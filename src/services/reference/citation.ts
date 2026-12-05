@@ -1,8 +1,8 @@
 /**
  * @fileoverview Citation vocabularies: the content-negotiation formats and their
- * media types, the CSL styles verified to render distinctly upstream, the known
- * silent fallbacks, and the CSL locales DataCite renders with their primary
- * dialects.
+ * media types, the CSL styles verified to render distinctly upstream, style
+ * aliases, the known silent fallbacks, and the CSL locales DataCite renders
+ * with their primary dialects.
  * @module services/reference/citation
  */
 
@@ -84,9 +84,35 @@ export const VERIFIED_CITATION_STYLES = [
   'bibtex',
 ] as const;
 
+/** Non-CSL style names resolved to a verified CSL style id before calling DataCite. */
+export const CITATION_STYLE_ALIASES: ReadonlyArray<{ alias: string; style: string }> = [
+  { alias: 'mla', style: 'modern-language-association' },
+  { alias: 'modern language association', style: 'modern-language-association' },
+];
+
+const STYLE_ALIASES_BY_KEY = new Map(
+  CITATION_STYLE_ALIASES.map(({ alias, style }): [string, string] => [alias, style]),
+);
+
+/** Resolved CSL style id, plus the normalized alias key when an alias was expanded. */
+export interface ResolvedCitationStyle {
+  normalizedFrom?: string;
+  style: string;
+}
+
+/**
+ * Normalizes a caller's style input (trimmed, lowercased, internal whitespace
+ * collapsed) and resolves known non-CSL aliases to their CSL style id.
+ * Canonical ids return without `normalizedFrom`.
+ */
+export function resolveCitationStyle(value: string): ResolvedCitationStyle {
+  const key = value.trim().toLowerCase().replace(/\s+/g, ' ');
+  const resolved = STYLE_ALIASES_BY_KEY.get(key);
+  return resolved ? { style: resolved, normalizedFrom: key } : { style: key };
+}
+
 /** Style ids known to fall back silently to APA upstream. */
 export const FALLBACK_CITATION_STYLES: ReadonlyArray<{ note: string; value: string }> = [
-  { value: 'mla', note: 'Not a CSL id; use modern-language-association.' },
   { value: 'chicago-fullnote-bibliography', note: 'Retired id; use chicago-notes-bibliography.' },
   { value: 'chicago-note-bibliography', note: 'Retired id; use chicago-notes-bibliography.' },
   { value: 'turabian-fullnote-bibliography', note: 'Retired id.' },

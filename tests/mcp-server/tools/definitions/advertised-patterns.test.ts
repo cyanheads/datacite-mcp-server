@@ -146,8 +146,15 @@ const CASES: PatternCase[] = [
     tool: getCitationTool,
     field: 'style',
     required: { doi: '10.5061/dryad.234' },
-    accepted: ['apa', ' IEEE ', 'chicago-author-date'],
-    rejected: ['apa 7', 'harvard/x'],
+    accepted: [
+      'apa',
+      ' IEEE ',
+      'chicago-author-date',
+      'MLA',
+      'Modern Language Association',
+      '  modern   language   association  ',
+    ],
+    rejected: ['apa 7', 'harvard/x', 'ieee style'],
   },
   {
     tool: getCitationTool,
@@ -164,34 +171,57 @@ const inputFor = (c: PatternCase, value: string) => ({
   [c.field]: c.array ? [value] : value,
 });
 
+function expectLinearPatternCpu(
+  pattern: RegExp,
+  shapes: ReadonlyArray<(n: number) => string>,
+  sizes: readonly number[],
+): void {
+  for (const shape of shapes) {
+    const times: number[] = [];
+    for (const size of sizes) {
+      const value = shape(size);
+      const results: boolean[] = [];
+      const started = process.threadCpuUsage();
+      for (let repeat = 0; repeat < 200; repeat++) results.push(pattern.test(value));
+      const used = process.threadCpuUsage(started);
+      const elapsed = used.user + used.system;
+      expect(results).toEqual(Array<boolean>(200).fill(false));
+      expect(elapsed).toBeLessThan(500_000);
+      times.push(Math.max(1, elapsed));
+    }
+    // Keep the slope below Bun's large-input regex execution-mode boundary.
+    expect(times[6]! / times[0]!).toBeLessThan(256);
+  }
+}
+
 describe('advertised identifier patterns', () => {
   it('scans license patterns with bounded thread CPU across 64-fold growth', () => {
-    const pattern = advertisedPattern(searchWorksTool, 'licenses');
-    const shapes = [
-      (n: number) => '('.repeat(n),
-      (n: number) => '[('.repeat(n / 2),
-      (n: number) => `a${' a'.repeat(n / 2)}!`,
-      (n: number) => `${'a'.repeat(n)}\n!`,
-      (n: number) => `${'a\n'.repeat(n / 2)}!`,
-      (n: number) => `a${' '.repeat(n)}!`,
-    ];
-    for (const shape of shapes) {
-      const times: number[] = [];
-      for (const size of [625, 1250, 2500, 5000, 10_000, 20_000, 40_000, 80_000]) {
-        const value = shape(size);
-        const results: boolean[] = [];
-        const started = process.threadCpuUsage();
-        for (let repeat = 0; repeat < 200; repeat++) results.push(pattern.test(value));
-        const used = process.threadCpuUsage(started);
-        const elapsed = used.user + used.system;
-        expect(results).toEqual(Array<boolean>(200).fill(false));
-        expect(elapsed).toBeLessThan(500_000);
-        times.push(Math.max(1, elapsed));
-      }
-      // Keep the slope below Bun's large-input regex execution-mode boundary.
-      expect(times[6]! / times[0]!).toBeLessThan(256);
-    }
+    expectLinearPatternCpu(
+      advertisedPattern(searchWorksTool, 'licenses'),
+      [
+        (n: number) => '('.repeat(n),
+        (n: number) => '[('.repeat(n / 2),
+        (n: number) => `a${' a'.repeat(n / 2)}!`,
+        (n: number) => `${'a'.repeat(n)}\n!`,
+        (n: number) => `${'a\n'.repeat(n / 2)}!`,
+        (n: number) => `a${' '.repeat(n)}!`,
+      ],
+      [625, 1250, 2500, 5000, 10_000, 20_000, 40_000, 80_000],
+    );
     // Thread CPU above bounds the work. Timeout 0: vitest can't interrupt a synchronous body, so a wall-time limit only fails linear work on a loaded machine.
+  }, 0);
+
+  it('scans the advertised style pattern in bounded linear time on whitespace runs', () => {
+    expectLinearPatternCpu(
+      advertisedPattern(getCitationTool, 'style'),
+      [
+        (n: number) => `${' '.repeat(n)}!`,
+        (n: number) => `${'modern '.repeat(Math.max(1, Math.floor(n / 7)))}!`,
+        (n: number) => `modern${' '.repeat(n)}language${' '.repeat(n)}!`,
+        (n: number) => `${'a'.repeat(n)}${' '.repeat(n)}!`,
+      ],
+      [625, 1250, 2500, 5000, 10_000, 20_000, 40_000],
+    );
   }, 0);
   it('cover every patterned input across the tool surface', () => {
     const patterned = TOOLS.flatMap((tool) =>

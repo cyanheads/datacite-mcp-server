@@ -14,6 +14,11 @@ import { type DocumentSlice, renderCitation, sliceDocument } from '@/services/da
 import { DataCiteService, type StyleVerdict } from '@/services/datacite/datacite-service.js';
 import { TtlCache } from '@/services/http/ttl-cache.js';
 import type { CachedResponse } from '@/services/http/upstream-client.js';
+import {
+  CITATION_STYLE_ALIASES,
+  FALLBACK_CITATION_STYLES,
+  resolveCitationStyle,
+} from '@/services/reference/citation.js';
 import { fixtureText } from '../../helpers/fixtures.js';
 import { dataCite, fastPacer, manualClock, TEST_VERSION, text } from '../../helpers/harness.js';
 
@@ -71,14 +76,15 @@ describe('style verdicts', () => {
   });
   it('settles a fallback style once, applies the verdict to any DOI, and recomputes it after 24 h', async () => {
     const { clock, http, service, styleVerdicts } = build();
-    const request = { format: 'text', style: 'mla' } as const;
+    const fallback = 'chicago-fullnote-bibliography';
+    const request = { format: 'text', style: fallback } as const;
     const ctx = createMockContext();
 
     await expect(
       renderCitation(service, { ...request, doi: '10.5061/dryad.8515' }, ctx),
     ).resolves.toEqual({ kind: 'unsupported_style' });
     expect(http.calls).toHaveLength(4);
-    expect(styleVerdicts.get('mla')).toBe('unsupported');
+    expect(styleVerdicts.get(fallback)).toBe('unsupported');
 
     clock.advance(DAY_MS - 1);
     await expect(
@@ -87,12 +93,12 @@ describe('style verdicts', () => {
     expect(http.calls).toHaveLength(4);
 
     clock.advance(1);
-    expect(styleVerdicts.get('mla')).toBeUndefined();
+    expect(styleVerdicts.get(fallback)).toBeUndefined();
     await expect(
       renderCitation(service, { ...request, doi: '10.5061/dryad.8515' }, ctx),
     ).resolves.toEqual({ kind: 'unsupported_style' });
     expect(http.calls).toHaveLength(8);
-    expect(styleVerdicts.get('mla')).toBe('unsupported');
+    expect(styleVerdicts.get(fallback)).toBe('unsupported');
   });
 
   it('renders an explicit apa without consulting the verdict cache', async () => {
@@ -108,6 +114,43 @@ describe('style verdicts', () => {
         'https://api.datacite.org/dois/text/x-bibliography/10.5061%2Fdryad.8515?style=apa',
     });
     expect(http.calls).toHaveLength(1);
+  });
+});
+
+describe('resolveCitationStyle', () => {
+  it.each([
+    ['mla', 'modern-language-association', 'mla'],
+    ['MLA', 'modern-language-association', 'mla'],
+    ['  MLA  ', 'modern-language-association', 'mla'],
+    ['Modern Language Association', 'modern-language-association', 'modern language association'],
+    [
+      '  modern   language\tassociation  ',
+      'modern-language-association',
+      'modern language association',
+    ],
+  ])('normalizes alias %j to %s (from %s)', (input, style, normalizedFrom) => {
+    expect(resolveCitationStyle(input)).toEqual({ style, normalizedFrom });
+  });
+
+  it.each([
+    ['modern-language-association', 'modern-language-association'],
+    ['Modern-Language-Association', 'modern-language-association'],
+    ['apa', 'apa'],
+    ['IEEE', 'ieee'],
+    ['vancouver', 'vancouver'],
+    ['chicago', 'chicago'],
+    ['harvard', 'harvard'],
+    ['constructor', 'constructor'],
+  ])('lowercases %j to %s without marking it as an alias', (input, style) => {
+    expect(resolveCitationStyle(input)).toEqual({ style });
+  });
+
+  it('omits mla from FALLBACK_CITATION_STYLES and declares it in CITATION_STYLE_ALIASES', () => {
+    expect(FALLBACK_CITATION_STYLES.some((entry) => entry.value === 'mla')).toBe(false);
+    expect(CITATION_STYLE_ALIASES).toEqual([
+      { alias: 'mla', style: 'modern-language-association' },
+      { alias: 'modern language association', style: 'modern-language-association' },
+    ]);
   });
 });
 

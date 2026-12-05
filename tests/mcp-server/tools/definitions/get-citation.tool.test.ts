@@ -49,6 +49,7 @@ const TERSE = '10.5555/terse';
 
 const DEFAULT_HTML = fixtureText('datacite/citations/dryad-8515-default.html');
 const IEEE_HTML = fixtureText('datacite/citations/dryad-8515-ieee.html');
+const MLA_HTML = fixtureText('datacite/citations/dryad-8515-modern-language-association.html');
 const CANARY_DEFAULT_HTML = fixtureText('datacite/citations/canary-dryad-234-default.html');
 /** Constructed — a record short enough to render identically in the default and a requested style. */
 const TERSE_HTML = 'Terse. (2020). <i>Terse record</i>. https://doi.org/10.5555/TERSE';
@@ -211,14 +212,155 @@ describe('style verdicts', () => {
     expect(http.calls).toHaveLength(3);
   });
 
-  it('rejects mla through the canary pair, then from the cached verdict with no request', async () => {
+  it('keeps apa, ieee, and vancouver unchanged with no normalization notice', async () => {
+    const vancouverHtml = '1. Ollomo B, et al. Data from: A new malaria agent. Dryad; 2011.';
     const { http } = initServices([
-      { match: negotiation(DOI, { style: 'mla' }), respond: html(DEFAULT_HTML) },
+      { match: negotiation(DOI, { style: 'apa' }), respond: html(DEFAULT_HTML) },
+      { match: negotiation(DOI, { style: 'ieee' }), respond: html(IEEE_HTML) },
+      { match: negotiation(DOI, { style: 'vancouver' }), respond: html(vancouverHtml) },
       { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
-      { match: negotiation(CANARY, { style: 'mla' }), respond: html(CANARY_DEFAULT_HTML) },
+    ]);
+    for (const style of ['apa', 'ieee', 'vancouver'] as const) {
+      const result = await run({ doi: DOI, style });
+      const out = output(result);
+      expect(out).toMatchObject({ found: true, style });
+      expect(out).not.toHaveProperty('notice');
+      expect(contentText(result)).toContain(`· **Style:** ${style}`);
+      expect(contentText(result)).not.toContain('Normalized style');
+    }
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it.each([
+    ['MLA', 'mla'],
+    ['mla', 'mla'],
+    ['  MLA  ', 'mla'],
+    ['Modern Language Association', 'modern language association'],
+    ['  modern   language\tassociation  ', 'modern language association'],
+  ])(
+    'resolves %j to modern-language-association with a normalization notice on both surfaces',
+    async (rawStyle, normalizedFrom) => {
+      const { http } = initServices([
+        {
+          match: negotiation(DOI, { style: 'modern-language-association' }),
+          respond: html(MLA_HTML),
+        },
+        { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
+      ]);
+      const result = await run({ doi: DOI, style: rawStyle });
+      expect(result.isError).toBeFalsy();
+      const expectedNotice = `Normalized style ${normalizedFrom} → modern-language-association.`;
+      expect(output(result)).toEqual({
+        found: true,
+        doi: DOI,
+        format: 'text',
+        mediaType: 'text/x-bibliography',
+        style: 'modern-language-association',
+        citation:
+          'Ollomo, Benjamin, et al. “Data from: A New Malaria Agent in African Hominids.” Version 1, Dryad, 1 Feb. 2011, https://doi.org/10.5061/DRYAD.8515.',
+        citationHtml: MLA_HTML.trim(),
+        notice: expectedNotice,
+      });
+      const content = contentText(result);
+      expect(content).toContain('· **Style:** modern-language-association');
+      expect(content).toContain(`> ${expectedNotice}`);
+      expect(http.calls).toHaveLength(2);
+      expect(
+        requestUrls(http).some(
+          (url) => url.searchParams.get('style') === 'modern-language-association',
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('reuses the modern-language-association verdict and response cache across MLA alias spellings', async () => {
+    const { http } = initServices([
+      {
+        match: negotiation(DOI, { style: 'modern-language-association' }),
+        respond: html(MLA_HTML),
+      },
+      { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
+    ]);
+    const first = await run({ doi: DOI, style: 'MLA' });
+    expect(output(first)).toMatchObject({
+      found: true,
+      style: 'modern-language-association',
+      notice: 'Normalized style mla → modern-language-association.',
+    });
+    expect(http.calls).toHaveLength(2);
+
+    const second = await run({ doi: DOI, style: 'Modern Language Association' });
+    expect(output(second)).toMatchObject({
+      found: true,
+      style: 'modern-language-association',
+      notice: 'Normalized style modern language association → modern-language-association.',
+    });
+    expect(contentText(second)).toContain(
+      '> Normalized style modern language association → modern-language-association.',
+    );
+    expect(http.calls).toHaveLength(2);
+
+    const canonical = await run({ doi: DOI, style: 'modern-language-association' });
+    expect(output(canonical)).not.toHaveProperty('notice');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each([
+    {
+      raw: 'chicago',
+      secondRaw: 'CHICAGO',
+      candidates: ['chicago-author-date', 'chicago-notes-bibliography'],
+    },
+    {
+      raw: 'harvard',
+      secondRaw: 'Harvard',
+      candidates: ['harvard-cite-them-right', 'elsevier-harvard'],
+    },
+  ])(
+    'rejects $raw with unsupported_style and candidate hints on both uncached and cached verdicts',
+    async ({ raw, secondRaw, candidates }) => {
+      const { http } = initServices([
+        { match: negotiation(DOI, { style: raw }), respond: html(DEFAULT_HTML) },
+        { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
+        { match: negotiation(CANARY, { style: raw }), respond: html(CANARY_DEFAULT_HTML) },
+        { match: negotiation(CANARY), respond: html(CANARY_DEFAULT_HTML) },
+      ]);
+      const first = await run({ doi: DOI, style: raw });
+      const firstError = expectToolError(
+        first,
+        'unsupported_style',
+        JsonRpcErrorCode.ValidationError,
+      );
+      const hint = (firstError.data?.recovery as { hint?: string } | undefined)?.hint;
+      expect(hint).toBeDefined();
+      for (const candidate of candidates) {
+        expect(hint).toContain(candidate);
+        expect(contentText(first)).toContain(candidate);
+      }
+      expect(contentText(first)).toContain(`Recovery: ${hint}`);
+      expect(http.calls).toHaveLength(4);
+
+      const second = await run({ doi: '10.5555/any', style: secondRaw });
+      const secondError = expectToolError(
+        second,
+        'unsupported_style',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(secondError.data?.recovery).toEqual({ hint });
+      expect(contentText(second)).toContain(`Recovery: ${hint}`);
+      expect(http.calls).toHaveLength(4);
+    },
+  );
+
+  it('rejects a retired style through the canary pair, then from the cached verdict with no request', async () => {
+    const retired = 'chicago-fullnote-bibliography';
+    const { http } = initServices([
+      { match: negotiation(DOI, { style: retired }), respond: html(DEFAULT_HTML) },
+      { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
+      { match: negotiation(CANARY, { style: retired }), respond: html(CANARY_DEFAULT_HTML) },
       { match: negotiation(CANARY), respond: html(CANARY_DEFAULT_HTML) },
     ]);
-    const result = await run({ doi: DOI, style: 'mla' });
+    const result = await run({ doi: DOI, style: retired });
     expectToolError(result, 'unsupported_style', JsonRpcErrorCode.ValidationError);
     expect(contentText(result)).toContain(
       'Recovery: Use a current independent CSL style id from datacite_list_reference topic citation_styles',
@@ -228,7 +370,7 @@ describe('style verdicts', () => {
       requestUrls(http).filter((url) => url.pathname === negotiationPath(CANARY)),
     ).toHaveLength(2);
 
-    const again = await run({ doi: '10.5555/any', style: 'MLA' });
+    const again = await run({ doi: '10.5555/any', style: 'Chicago-Fullnote-Bibliography' });
     expectToolError(again, 'unsupported_style', JsonRpcErrorCode.ValidationError);
     expect(http.calls).toHaveLength(4);
   });
@@ -1022,6 +1164,45 @@ describe('document slices', () => {
     expect(contentText(result)).toContain('a'.repeat(CAP - 1));
   });
 
+  it('slices an MLA-aliased citation using the resolved style id in nextCall and keeps the notice on both surfaces', async () => {
+    const htmlBody = 'Ollomo, Benjamin, et al. <i>Malaria</i> &amp; Dryad.';
+    const { http } = initServices([
+      {
+        match: negotiation(DOI, { style: 'modern-language-association' }),
+        respond: html(htmlBody),
+      },
+      { match: negotiation(DOI), respond: html(DEFAULT_HTML) },
+    ]);
+    const pages = await walk({ doi: DOI, style: 'MLA', limit: 20 });
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages.map((page) => page.citationHtml).join('')).toBe(htmlBody);
+    expect(pages[0]!.style).toBe('modern-language-association');
+    expect(pages[0]!.notice).toContain('Normalized style mla → modern-language-association.');
+    expect(nextCall(pages[0]!.notice)).toMatchObject({
+      doi: DOI,
+      format: 'text',
+      style: 'modern-language-association',
+      limit: 20,
+    });
+    for (const page of pages.slice(1)) {
+      expect(page.style).toBe('modern-language-association');
+      expect(page.notice).not.toContain('Normalized style');
+    }
+
+    const pastEnd = await run({ doi: DOI, style: 'MLA', offset: htmlBody.length + 5, limit: 20 });
+    expect(output(pastEnd)).toMatchObject({
+      found: true,
+      style: 'modern-language-association',
+      citation: '',
+      citationHtml: '',
+      shown: 0,
+    });
+    expect(output(pastEnd).notice).toContain('Normalized style mla → modern-language-association.');
+    expect(output(pastEnd).notice).toContain('at or past the end');
+    expect(markdownText(contentText(pastEnd))).toContain(output(pastEnd).notice!);
+    expect(http.calls).toHaveLength(2);
+  });
+
   it('slices a formatted citation before deriving its text, keeping a style notice beside the disclosure', async () => {
     const style = 'apa-single-spaced';
     const htmlBody = `${'Author, A., '.repeat(10_000)}(2020). <i>Big</i>.`;
@@ -1228,6 +1409,7 @@ describe('declared errors and input', () => {
 
   it.each([
     { format: 'bibtex', style: 'ieee' },
+    { format: 'bibtex', style: 'Modern Language Association' },
     { format: 'csl_json', locale: 'de' },
     { format: 'ris', locale: 'xx-XX' },
   ] as const)('rejects %j as style_requires_text before any request', async (input) => {
@@ -1323,6 +1505,10 @@ describe('declared errors and input', () => {
   it.each([
     { doi: 'dryad.8515' },
     { doi: DOI, style: 'ieee style' },
+    { doi: DOI, style: 'modern language' },
+    { doi: DOI, style: 'modern language association 9th' },
+    { doi: DOI, style: 'modern-language association' },
+    { doi: DOI, style: 'chicago style' },
     { doi: DOI, style: 'chicago_author_date' },
     { doi: DOI, locale: 'english' },
     { doi: DOI, locale: 'd' },

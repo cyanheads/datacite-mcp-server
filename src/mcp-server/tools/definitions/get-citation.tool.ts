@@ -17,6 +17,7 @@ import {
   CITATION_FORMAT_IDS,
   CITATION_FORMATS,
   type CitationFormat,
+  resolveCitationStyle,
   resolveCslLocale,
 } from '@/services/reference/citation.js';
 import { buildResolver } from '@/services/reference/lookup.js';
@@ -84,6 +85,18 @@ const NO_RENDERING = {
   204: 'HTTP 204, no metadata available',
   400: 'HTTP 400 from its renderer',
 } as const;
+
+/** Ambiguous bare style family names whose `unsupported_style` error names verified ids. */
+const UNSUPPORTED_STYLE_HINTS = new Map<string, string>([
+  [
+    'chicago',
+    'Use a specific Chicago CSL style id such as chicago-author-date or chicago-notes-bibliography; verified ids: datacite_list_reference topic citation_styles.',
+  ],
+  [
+    'harvard',
+    'Use a specific Harvard CSL style id such as harvard-cite-them-right or elsevier-harvard; verified ids: datacite_list_reference topic citation_styles.',
+  ],
+]);
 
 export const getCitationTool = tool('datacite_get_citation', {
   title: 'Get DataCite citation',
@@ -163,11 +176,11 @@ export const getCitationTool = tool('datacite_get_citation', {
         .string()
         .max(MAX_CHARS.style)
         .regex(
-          /^\s*[A-Za-z0-9-]+\s*$/,
-          'Expected a CSL style id of letters, digits, and hyphens, such as apa, ieee, or chicago-author-date; verified ids: datacite_list_reference topic citation_styles.',
+          /^\s*(?:[A-Za-z0-9-]+|[Mm][Oo][Dd][Ee][Rr][Nn]\s+[Ll][Aa][Nn][Gg][Uu][Aa][Gg][Ee]\s+[Aa][Ss][Ss][Oo][Cc][Ii][Aa][Tt][Ii][Oo][Nn])\s*$/,
+          'Expected a CSL style id of letters, digits, and hyphens (such as apa, ieee, or chicago-author-date), or the MLA alias (mla / Modern Language Association); verified ids: datacite_list_reference topic citation_styles.',
         ),
     ).describe(
-      'CSL style id for format text, e.g. apa (default), ieee, chicago-author-date, modern-language-association, vancouver, nature. Lowercased. A style that would silently fall back to APA is rejected. Verified ids: datacite_list_reference topic citation_styles.',
+      'CSL style id for format text, e.g. apa (default), ieee, chicago-author-date, modern-language-association, vancouver, nature. Lowercased; mla and Modern Language Association resolve to modern-language-association with a notice. A style that would silently fall back to APA is rejected. Verified ids: datacite_list_reference topic citation_styles.',
     ),
     locale: optionalString(
       z
@@ -247,7 +260,7 @@ export const getCitationTool = tool('datacite_get_citation', {
       .string()
       .optional()
       .describe(
-        'Set when the style could not be confirmed as distinct from APA, JATS contains empty names or inconsistent years, a limit over 1,000,000 was applied as 1,000,000, or citation is a slice of the document (its range and the call that continues it).',
+        'Set when a style alias was normalized (mla or Modern Language Association → modern-language-association), the style could not be confirmed as distinct from APA, JATS contains empty names or inconsistent years, a limit over 1,000,000 was applied as 1,000,000, or citation is a slice of the document (its range and the call that continues it).',
       ),
   },
 
@@ -276,7 +289,8 @@ export const getCitationTool = tool('datacite_get_citation', {
         'locale is not a CSL locale DataCite renders; DataCite would silently render the whole citation as APA in US English.',
       );
     }
-    const style = input.style?.toLowerCase();
+    const resolvedStyle = input.style ? resolveCitationStyle(input.style) : undefined;
+    const style = resolvedStyle?.style;
 
     const outcome = await renderCitation(
       getDataCiteService(),
@@ -284,9 +298,11 @@ export const getCitationTool = tool('datacite_get_citation', {
       ctx,
     );
     if (outcome.kind === 'unsupported_style') {
+      const hint = style ? UNSUPPORTED_STYLE_HINTS.get(style) : undefined;
       throw ctx.fail(
         'unsupported_style',
         'DataCite renders the requested style as the default APA citation, so that style id is not supported upstream (unknown, retired, wrong-case, or a dependent journal style).',
+        ...(hint ? [{ recovery: { hint } }] : []),
       );
     }
     if (outcome.kind === 'no_content') {
@@ -306,7 +322,11 @@ export const getCitationTool = tool('datacite_get_citation', {
       };
     }
 
-    const notices: string[] = outcome.notice ? [outcome.notice] : [];
+    const notices: string[] = [];
+    if (resolvedStyle?.normalizedFrom) {
+      notices.push(`Normalized style ${resolvedStyle.normalizedFrom} → ${resolvedStyle.style}.`);
+    }
+    if (outcome.notice) notices.push(outcome.notice);
     const limit = applyCount(
       input.limit,
       MAX_SLICE_UNITS,
