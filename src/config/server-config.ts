@@ -6,7 +6,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { config, parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
+import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
   clampLimits: z
@@ -33,8 +33,6 @@ export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 let _config: ServerConfig | undefined;
 
 export function getServerConfig(): ServerConfig {
-  /** tool() emits schemas during import; reuse the core .env loader before parsing their count policy. */
-  void config.pkg;
   _config ??= parseEnvConfig(ServerConfigSchema, {
     clampLimits: 'DATACITE_CLAMP_LIMITS',
     contactEmail: 'DATACITE_CONTACT_EMAIL',

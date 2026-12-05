@@ -57,6 +57,7 @@ describe('createApp options', () => {
       'teardown',
       'title',
       'tools',
+      'usageReporting',
     ]);
   });
 
@@ -67,8 +68,11 @@ describe('createApp options', () => {
     expect(options.skills).toBe('skills');
   });
 
-  it('runs stateless', () => {
+  it('runs stateless and configures opt-in usage reporting', () => {
     expect(options.sessionMode).toBe('stateless');
+    expect(options.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
   });
 
   it('orients with instructions under 2,048 characters that name every tool', () => {
