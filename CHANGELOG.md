@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-05
+
+Expand DataCite unknown-value codes, AND affiliation and provider search filters, resolve MLA citation aliases, read Event Data part links, and add opt-in usage reports.
+
 ## [0.2.3](changelog/0.2.x/0.2.3.md) — 2026-11-25
 
 datacite_search_works gains a bbox filter with per-row inBbox, datacite_get_work gains sections to skip heavy record groups, and requests past DataCite's URL limit fail as request_too_long instead of a bare HTTP 414.
