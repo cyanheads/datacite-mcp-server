@@ -22,11 +22,17 @@ const PersonSchema = z
     name: z
       .string()
       .describe(
-        'Plain-text name, with formatting tags removed and entities decoded once; usually "Family, Given" for a person.',
+        'Plain-text name, with formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded; usually "Family, Given" for a person.',
       ),
     nameType: z.string().optional().describe('Personal or Organizational, when deposited.'),
-    givenName: z.string().optional().describe('Plain-text given name, when deposited.'),
-    familyName: z.string().optional().describe('Plain-text family name, when deposited.'),
+    givenName: z
+      .string()
+      .optional()
+      .describe('Plain-text given name, when deposited (omitted when code-only).'),
+    familyName: z
+      .string()
+      .optional()
+      .describe('Plain-text family name, when deposited (omitted when code-only).'),
     contributorType: z
       .string()
       .optional()
@@ -241,7 +247,7 @@ export const getWorkTool = tool('datacite_get_work', {
             title: z
               .string()
               .describe(
-                'Plain-text title, with formatting tags removed and entities decoded once.',
+                'Plain-text title, with formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
               ),
             titleType: z
               .string()
@@ -276,7 +282,7 @@ export const getWorkTool = tool('datacite_get_work', {
         name: z
           .string()
           .describe(
-            'Plain-text publisher name, with formatting tags removed and entities decoded once.',
+            'Plain-text publisher name, with formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
           ),
         rorId: z.string().optional().describe('Publisher ROR ID, when deposited.'),
       })
@@ -515,7 +521,9 @@ export const getWorkTool = tool('datacite_get_work', {
             title: z
               .string()
               .optional()
-              .describe('Plain-text related item title, normalized once.'),
+              .describe(
+                'Plain-text related item title, normalized once, with DataCite Appendix 3 unknown-value codes expanded.',
+              ),
             volume: z.string().optional().describe('Volume, as deposited.'),
             issue: z.string().optional().describe('Issue, as deposited.'),
             number: z
@@ -535,7 +543,9 @@ export const getWorkTool = tool('datacite_get_work', {
             publisher: z
               .string()
               .optional()
-              .describe("The related item's plain-text publisher name."),
+              .describe(
+                "The related item's plain-text publisher name, with DataCite Appendix 3 unknown-value codes expanded.",
+              ),
             publicationYear: z.number().optional().describe("The related item's publication year."),
             creators: z
               .array(PersonSchema)

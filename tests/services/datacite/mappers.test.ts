@@ -5,8 +5,11 @@
  * @module tests/services/datacite/mappers.test
  */
 
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { describe, expect, it } from 'vitest';
+import { flattenInline, tableCell } from '@/mcp-server/tools/definitions/_text.js';
 import {
+  firstTitle,
   mapRepository,
   mapWork,
   mapWorkRow,
@@ -636,7 +639,13 @@ describe('mapWork', () => {
           identifier: 'urn:nbn:de:bsz:16-diglit-527578',
           identifierType: 'URN',
           title: 'Familienkorrespondenz Klee',
-          creators: [{ name: ':none', otherIdentifiers: [], affiliations: [] }],
+          creators: [
+            {
+              name: 'Unknown value (:none — never had a value, never will)',
+              otherIdentifiers: [],
+              affiliations: [],
+            },
+          ],
         },
       ]);
     });
@@ -1082,4 +1091,366 @@ describe('mapWorkRow rightsUris', () => {
       expect(mapWorkRow(record(attributes), new Map())).not.toHaveProperty('rightsUris');
     },
   );
+});
+
+describe('DataCite Schema 4.6 unknown-value codes', () => {
+  it.each([
+    'None',
+    'TBA',
+    'uNAS',
+    'Title with :none inside',
+    '(:unkn) unknown',
+    '((:unav))',
+    '(:unav',
+    ':unav)',
+    ':unknown',
+    ': unav',
+    'Smith, John',
+    'Doe, Jr., John',
+  ])('leaves non-code text %j untouched across titles, publishers, and people', (literal) => {
+    const raw = record({
+      titles: [{ title: literal }],
+      publisher: { name: literal },
+      creators: [{ name: literal }],
+      contributors: [{ name: literal, contributorType: 'Editor' }],
+      relatedItems: [
+        {
+          relationType: 'IsPartOf',
+          titles: [{ title: literal }],
+          publisher: literal,
+          creators: [{ name: literal }],
+        },
+      ],
+    });
+    expect(firstTitle(raw.attributes)).toBe(literal);
+    const row = mapWorkRow(raw, new Map());
+    expect(row.title).toBe(literal);
+    expect(row.publisher).toBe(literal);
+    expect(row.creators).toEqual([literal]);
+    const { work } = mapWork(raw, undefined);
+    expect(work.titles[0]?.title).toBe(literal);
+    expect(work.publisher?.name).toBe(literal);
+    expect(work.creators[0]?.name).toBe(literal);
+    expect(work.contributors[0]?.name).toBe(literal);
+    expect(work.relatedItems[0]?.title).toBe(literal);
+    expect(work.relatedItems[0]?.publisher).toBe(literal);
+    expect(work.relatedItems[0]?.creators?.[0]?.name).toBe(literal);
+  });
+
+  it('leaves codes untouched in non-target fields (descriptions, subjects, identifiers, affiliations)', () => {
+    const { work } = mapWork(
+      record({
+        creators: [
+          {
+            name: 'Carberry, Josiah',
+            nameIdentifiers: [{ nameIdentifier: '(:unav)', nameIdentifierScheme: 'Other' }],
+            affiliation: [{ name: ':none' }],
+          },
+        ],
+        subjects: [{ subject: ':unav' }],
+        descriptions: [{ description: ':none', descriptionType: 'Abstract' }],
+        fundingReferences: [{ funderName: ':unkn' }],
+      }),
+      undefined,
+    );
+    expect(work.creators[0]?.otherIdentifiers).toEqual([
+      { identifier: '(:unav)', scheme: 'Other' },
+    ]);
+    expect(work.creators[0]?.affiliations).toEqual([{ name: ':none' }]);
+    expect(work.subjects).toEqual([{ subject: ':unav' }]);
+    expect(work.descriptions).toEqual([{ description: ':none', descriptionType: 'Abstract' }]);
+    expect(work.fundingReferences).toEqual([{ funderName: ':unkn' }]);
+  });
+
+  const ALL_CODES = [
+    [':unac', 'Unknown value (:unac — temporarily inaccessible)'],
+    [':unal', 'Unknown value (:unal — unallowed, suppressed intentionally)'],
+    [':unap', 'Unknown value (:unap — not applicable, makes no sense)'],
+    [':unas', 'Unknown value (:unas — value unassigned (e.g., Untitled))'],
+    [':unav', 'Unknown value (:unav — value unavailable, possibly unknown)'],
+    [':unkn', 'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))'],
+    [':none', 'Unknown value (:none — never had a value, never will)'],
+    [':null', 'Unknown value (:null — explicitly and meaningfully empty)'],
+    [':tba', 'Unknown value (:tba — to be assigned or announced later)'],
+    [':etal', 'Unknown value (:etal — too numerous to list (et alia))'],
+  ] as const;
+
+  it.each(ALL_CODES)(
+    'expands %s across titles, publishers, and people with zero Markdown backslash escapes',
+    (code, expected) => {
+      const raw = record({
+        titles: [{ title: code }],
+        publisher: { name: code },
+        creators: [{ name: code }],
+        contributors: [{ name: code, contributorType: 'DataCurator' }],
+        relatedItems: [
+          {
+            relationType: 'IsPublishedIn',
+            titles: [{ title: code }],
+            publisher: code,
+            creators: [{ name: code }],
+            contributors: [{ name: code, contributorType: 'Editor' }],
+          },
+        ],
+      });
+      expect(firstTitle(raw.attributes)).toBe(expected);
+      const row = mapWorkRow(raw, new Map());
+      expect(row.title).toBe(expected);
+      expect(row.publisher).toBe(expected);
+      expect(row.creators).toEqual([expected]);
+      const { work } = mapWork(raw, undefined);
+      expect(work.titles[0]?.title).toBe(expected);
+      expect(work.publisher?.name).toBe(expected);
+      expect(work.creators[0]?.name).toBe(expected);
+      expect(work.contributors[0]?.name).toBe(expected);
+      expect(work.relatedItems[0]?.title).toBe(expected);
+      expect(work.relatedItems[0]?.publisher).toBe(expected);
+      expect(work.relatedItems[0]?.creators?.[0]?.name).toBe(expected);
+      expect(work.relatedItems[0]?.contributors?.[0]?.name).toBe(expected);
+      // Every marker passes through inline and table encoders byte-identically without backslashes.
+      expect(escapeMarkdownInline(expected)).toBe(expected);
+      expect(flattenInline(expected)).toBe(expected);
+      expect(tableCell(expected)).toBe(expected);
+      expect(expected).not.toContain('\\');
+    },
+  );
+
+  it.each([
+    ':Unav',
+    ':UNAV',
+    '  :unav  ',
+    '(:unav)',
+    '(:Unav)',
+    ' ( :UNAV ) ',
+    '<i>:unav</i>',
+    '&#58;unav',
+  ])(
+    'recognizes variant %j regardless of case, whitespace, single matched parens, or HTML',
+    (rawVal) => {
+      const expected = 'Unknown value (:unav — value unavailable, possibly unknown)';
+      const raw = record({
+        titles: [{ title: rawVal }],
+        publisher: rawVal,
+        creators: [{ name: rawVal }],
+      });
+      expect(firstTitle(raw.attributes)).toBe(expected);
+      const row = mapWorkRow(raw, new Map());
+      expect(row.title).toBe(expected);
+      expect(row.publisher).toBe(expected);
+      expect(row.creators).toEqual([expected]);
+      const { work } = mapWork(raw, undefined);
+      expect(work.titles[0]?.title).toBe(expected);
+      expect(work.publisher?.name).toBe(expected);
+      expect(work.creators[0]?.name).toBe(expected);
+    },
+  );
+
+  it('handles "Family, Given" pairs: collapses identical codes, lists distinct, drops code beside real name', () => {
+    const unav = 'Unknown value (:unav — value unavailable, possibly unknown)';
+    const unkn = 'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))';
+    const raw = record({
+      creators: [
+        // Live 10.12921/cmst.2010.16.02 shape: identical code pair + code-only givenName/familyName
+        {
+          nameType: 'Personal',
+          givenName: '(:unav)',
+          familyName: '(:unav)',
+          name: '(:unav), (:unav)',
+          nameIdentifiers: [{ nameIdentifierScheme: 'Other', nameIdentifier: '(:unav)' }],
+          affiliation: [],
+        },
+        // Distinct code pair
+        {
+          givenName: '(:unkn)',
+          familyName: '(:unav)',
+          name: '(:unav), (:unkn)',
+        },
+        // Real family + code given
+        {
+          givenName: '(:unav)',
+          familyName: 'Smith',
+          name: 'Smith, (:unav)',
+        },
+        // Code family + real given
+        {
+          givenName: 'Jane',
+          familyName: ':unkn',
+          name: ':unkn, Jane',
+        },
+        // Code paired with empty side
+        { name: '(:unav), ' },
+        { name: ', (:unkn)' },
+      ],
+    });
+    const { work } = mapWork(raw, undefined);
+    expect(work.creators).toStrictEqual([
+      {
+        name: unav,
+        nameType: 'Personal',
+        otherIdentifiers: [{ identifier: '(:unav)', scheme: 'Other' }],
+        affiliations: [],
+      },
+      {
+        name: `${unav}, ${unkn}`,
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+      {
+        name: 'Smith',
+        familyName: 'Smith',
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+      {
+        name: 'Jane',
+        givenName: 'Jane',
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+      {
+        name: unav,
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+      {
+        name: unkn,
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+    ]);
+    const row = mapWorkRow(raw, new Map());
+    expect(row.creators).toEqual([unav, `${unav}, ${unkn}`, 'Smith', 'Jane', unav]);
+    expect(row.creatorCount).toBe(6);
+    expect(flattenInline(`${unav}, ${unkn}`)).toBe(`${unav}, ${unkn}`);
+  });
+
+  it('preserves real affiliations, ORCID, roles, nameType, and publisher ROR alongside expanded codes', () => {
+    const unkn = 'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))';
+    const unav = 'Unknown value (:unav — value unavailable, possibly unknown)';
+    const { work } = mapWork(
+      record({
+        publisher: {
+          name: '(:unav)',
+          publisherIdentifier: 'https://ror.org/00x6h5n95',
+          publisherIdentifierScheme: 'ROR',
+        },
+        creators: [
+          {
+            nameType: 'Personal',
+            name: ':unkn',
+            givenName: '',
+            familyName: '',
+            nameIdentifiers: [
+              { nameIdentifier: '0000-0002-1825-0097', nameIdentifierScheme: 'ORCID' },
+            ],
+            affiliation: [
+              {
+                name: 'Archeologický ústav AV ČR, Praha, v. v. i.',
+                affiliationIdentifier: 'https://ror.org/01a7rqj69',
+                affiliationIdentifierScheme: 'ROR',
+              },
+            ],
+          },
+        ],
+        contributors: [
+          {
+            nameType: 'Personal',
+            name: ':unkn',
+            givenName: ':unkn',
+            familyName: ':unkn',
+            contributorType: 'ProjectLeader',
+            affiliation: [],
+          },
+        ],
+      }),
+      undefined,
+    );
+    expect(work.publisher).toStrictEqual({ name: unav, rorId: '00x6h5n95' });
+    expect(work.creators).toStrictEqual([
+      {
+        name: unkn,
+        nameType: 'Personal',
+        orcid: '0000-0002-1825-0097',
+        otherIdentifiers: [],
+        affiliations: [{ name: 'Archeologický ústav AV ČR, Praha, v. v. i.', rorId: '01a7rqj69' }],
+      },
+    ]);
+    expect(work.contributors).toStrictEqual([
+      {
+        name: unkn,
+        nameType: 'Personal',
+        contributorType: 'ProjectLeader',
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+    ]);
+  });
+
+  it('unifies mapWorkRow creator fallback with mapPerson when name is absent or blank', () => {
+    const unav = 'Unknown value (:unav — value unavailable, possibly unknown)';
+    const unkn = 'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))';
+    const raw = record({
+      creators: [
+        { givenName: 'Josiah', familyName: 'Carberry' },
+        { name: '<span></span>', givenName: 'Ada', familyName: 'Lovelace' },
+        { givenName: 'Jane', familyName: '(:unav)' },
+        { givenName: '(:unav)', familyName: '(:unav)' },
+        { givenName: '(:unav)', familyName: '(:unkn)' },
+        { givenName: '  ', familyName: '  ' },
+      ],
+    });
+    const row = mapWorkRow(raw, new Map());
+    const { work } = mapWork(raw, undefined);
+    const expectedNames = ['Josiah Carberry', 'Ada Lovelace', 'Jane', unav, `${unav}, ${unkn}`];
+    expect(row.creators).toEqual(expectedNames);
+    expect(row.creatorCount).toBe(5);
+    expect(work.creators.map((c) => c.name)).toEqual(expectedNames);
+    expect(work.creators[2]).toStrictEqual({
+      name: 'Jane',
+      givenName: 'Jane',
+      otherIdentifiers: [],
+      affiliations: [],
+    });
+    expect(work.creators[3]).toStrictEqual({
+      name: unav,
+      otherIdentifiers: [],
+      affiliations: [],
+    });
+    expect(work.creators[4]).toStrictEqual({
+      name: `${unav}, ${unkn}`,
+      otherIdentifiers: [],
+      affiliations: [],
+    });
+  });
+
+  it('parses worst-case 80k-char inputs in linear time without backtracking', () => {
+    const openParens = '('.repeat(80_000);
+    const paddedUnclosed = `(${' '.repeat(80_000)}:unav`;
+    const paddedValid = `(${' '.repeat(40_000)}:unav${' '.repeat(40_000)})`;
+    const nestedParens = `${'('.repeat(40_000)}:unav${')'.repeat(40_000)}`;
+    const manyCommas = `${', '.repeat(40_000)}:unav`;
+    const commaParens = `Smith, ${openParens}`;
+
+    const raw = record({
+      titles: [{ title: openParens }, { title: paddedUnclosed }, { title: paddedValid }],
+      creators: [
+        { name: nestedParens },
+        { name: manyCommas },
+        { name: commaParens },
+        { name: paddedValid },
+      ],
+    });
+    const { work } = mapWork(raw, undefined);
+    expect(work.titles[0]?.title).toBe(openParens);
+    expect(work.titles[1]?.title).toBe(`( :unav`);
+    expect(work.titles[2]?.title).toBe(
+      'Unknown value (:unav — value unavailable, possibly unknown)',
+    );
+    expect(work.creators[0]?.name).toBe(nestedParens);
+    expect(work.creators[1]?.name).toBe(manyCommas);
+    expect(work.creators[2]?.name).toBe(commaParens);
+    expect(work.creators[3]?.name).toBe(
+      'Unknown value (:unav — value unavailable, possibly unknown)',
+    );
+  });
 });

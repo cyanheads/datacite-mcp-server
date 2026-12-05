@@ -1279,7 +1279,7 @@ describe('relatedItems', () => {
         '  - Contributor: Klee, Lily — role RelatedPerson; Personal; given Lily; family Klee',
         '  - Contributor: Klee, Paul — role RelatedPerson; Personal; given Paul; family Klee',
         '- IsPartOf: Text; URN urn:nbn:de:bsz:16-diglit-527578; "Familienkorrespondenz Klee"',
-        '  - Creator: :none',
+        '  - Creator: Unknown value (:none — never had a value, never will)',
       ].join('\n'),
     );
     expect(html(letter)).toContain(
@@ -1971,5 +1971,149 @@ describe('names, publishers, funders, and subject terms as plain text', () => {
     );
     expect(markdownText(text)).toContain('Igneous>Rock');
     expect(text).not.toMatch(/&(amp|gt|ouml|Aring);/);
+  });
+});
+
+describe('DataCite Schema 4.6 unknown-value codes', () => {
+  it('expands unknown-value codes across titles, publishers, people, and related items on both surfaces without escapes', async () => {
+    const unav = 'Unknown value (:unav — value unavailable, possibly unknown)';
+    const unkn = 'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))';
+    const none = 'Unknown value (:none — never had a value, never will)';
+    const tba = 'Unknown value (:tba — to be assigned or announced later)';
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.12921/cmst.2010.16.02', {
+          titles: [{ title: ':unav' }, { title: '(:TBA)', titleType: 'AlternativeTitle' }],
+          publisher: { name: '(:Unav)' },
+          creators: [
+            {
+              nameType: 'Personal',
+              givenName: '(:unav)',
+              familyName: '(:unav)',
+              name: '(:unav), (:unav)',
+              nameIdentifiers: [{ nameIdentifierScheme: 'Other', nameIdentifier: '(:unav)' }],
+              affiliation: [],
+            },
+            {
+              nameType: 'Personal',
+              givenName: '',
+              familyName: '',
+              name: ':unkn',
+              affiliation: [{ name: 'Archeologický ústav AV ČR, Praha, v. v. i.' }],
+            },
+          ],
+          contributors: [
+            {
+              nameType: 'Personal',
+              name: ':unkn',
+              givenName: ':unkn',
+              familyName: ':unkn',
+              contributorType: 'ProjectLeader',
+              affiliation: [],
+            },
+          ],
+          relatedItems: [
+            {
+              relationType: 'IsPublishedIn',
+              relatedItemType: 'Journal',
+              titles: [{ title: ':none' }],
+              publisher: ':unav',
+              creators: [{ name: '(:unav), Jane', givenName: 'Jane', familyName: '(:unav)' }],
+              contributors: [{ name: ':unkn', contributorType: 'Editor' }],
+            },
+          ],
+        }),
+      },
+    ]);
+    const result = await run('10.12921/cmst.2010.16.02');
+    const out = output(result);
+    expect(out.titles).toEqual([{ title: unav }, { title: tba, titleType: 'AlternativeTitle' }]);
+    expect(out.publisher).toEqual({ name: unav });
+    expect(out.creators).toEqual([
+      {
+        name: unav,
+        nameType: 'Personal',
+        otherIdentifiers: [{ identifier: '(:unav)', scheme: 'Other' }],
+        affiliations: [],
+      },
+      {
+        name: unkn,
+        nameType: 'Personal',
+        otherIdentifiers: [],
+        affiliations: [{ name: 'Archeologický ústav AV ČR, Praha, v. v. i.' }],
+      },
+    ]);
+    expect(out.contributors).toEqual([
+      {
+        name: unkn,
+        nameType: 'Personal',
+        contributorType: 'ProjectLeader',
+        otherIdentifiers: [],
+        affiliations: [],
+      },
+    ]);
+    expect(out.relatedItems).toEqual([
+      {
+        relationType: 'IsPublishedIn',
+        relatedItemType: 'Journal',
+        title: none,
+        publisher: unav,
+        creators: [
+          {
+            name: 'Jane',
+            givenName: 'Jane',
+            otherIdentifiers: [],
+            affiliations: [],
+          },
+        ],
+        contributors: [
+          {
+            name: unkn,
+            contributorType: 'Editor',
+            otherIdentifiers: [],
+            affiliations: [],
+          },
+        ],
+      },
+    ]);
+    const text = contentText(result);
+    expect(text).toContain(`# ${unav}\n`);
+    expect(text).toContain(`**Publisher:** ${unav}\n`);
+    expect(text).toContain(`## Titles\n- ${unav}\n- ${tba} (AlternativeTitle)\n`);
+    expect(text).toContain(
+      `## Creators\n- ${unav} — Personal; Other (:unav)\n- ${unkn} — Personal; Archeologický ústav AV ČR, Praha, v. v. i.\n`,
+    );
+    expect(text).toContain(`## Contributors\n- ${unkn} — role ProjectLeader; Personal\n`);
+    expect(text).toContain(
+      `- IsPublishedIn: Journal; "${none}"; publisher ${unav}\n  - Creator: Jane — given Jane\n  - Contributor: ${unkn} — role Editor`,
+    );
+    expect(text).not.toContain('given (:unav)');
+    expect(text).not.toContain('family (:unav)');
+    expect(text).not.toContain('\\');
+    expect(markdownText(text)).toContain(unav);
+    expect(markdownText(text)).toContain(unkn);
+  });
+
+  it('leaves prose, unprefixed words, inline codes, and trailing-text codes untouched on both surfaces', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.5555/non-codes', {
+          titles: [{ title: 'None — TBA for uNAS with :none inline' }],
+          publisher: { name: 'TBA Press' },
+          creators: [{ name: '(:unkn) unknown' }, { name: 'None' }],
+        }),
+      },
+    ]);
+    const result = await run('10.5555/non-codes');
+    const out = output(result);
+    expect(out.titles?.[0]?.title).toBe('None — TBA for uNAS with :none inline');
+    expect(out.publisher?.name).toBe('TBA Press');
+    expect(out.creators?.map((c) => c.name)).toEqual(['(:unkn) unknown', 'None']);
+    const text = contentText(result);
+    expect(text).toContain('# None — TBA for uNAS with :none inline\n');
+    expect(text).toContain('**Publisher:** TBA Press\n');
+    expect(text).toContain('## Creators\n- (:unkn) unknown\n- None\n');
   });
 });

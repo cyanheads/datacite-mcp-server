@@ -58,7 +58,7 @@ export const publicationYear = (attributes: RawDoiAttributes): number | undefine
   yearOf(attributes.publicationYear);
 
 export const firstTitle = (attributes: RawDoiAttributes): string | undefined =>
-  attributes.titles?.map((t) => plainText(t.title)).find((t) => t !== undefined);
+  attributes.titles?.map((t) => plainTextOrUnknown(t.title)).find((t) => t !== undefined);
 
 /**
  * Deposited display text as plain text: recognized formatting tags stripped,
@@ -70,9 +70,111 @@ export const firstTitle = (attributes: RawDoiAttributes): string | undefined =>
 const plainText = (value: unknown): string | undefined =>
   typeof value === 'string' ? text(htmlToText(value)) : undefined;
 
+/**
+ * DataCite Metadata Schema 4.6 Appendix 3 unknown-value code → rendered marker.
+ * `Map`-keyed because callers pass depositor text (`__proto__`/`constructor` safe).
+ */
+const UNKNOWN_VALUE_MARKERS = new Map<string, string>(
+  (
+    [
+      [':unac', 'temporarily inaccessible'],
+      [':unal', 'unallowed, suppressed intentionally'],
+      [':unap', 'not applicable, makes no sense'],
+      [':unas', 'value unassigned (e.g., Untitled)'],
+      [':unav', 'value unavailable, possibly unknown'],
+      [':unkn', 'known to be unknown (e.g., Anonymous, Inconnue)'],
+      [':none', 'never had a value, never will'],
+      [':null', 'explicitly and meaningfully empty'],
+      [':tba', 'to be assigned or announced later'],
+      [':etal', 'too numerous to list (et alia)'],
+    ] as const
+  ).map(([code, definition]) => [code, `Unknown value (${code} — ${definition})`]),
+);
+
+/**
+ * Recognizes a standalone DataCite Schema 4.6 Appendix 3 unknown-value code —
+ * trimmed, case-insensitive, with at most one matched pair of surrounding
+ * parentheses — and returns its rendered marker. Strictly linear in
+ * `value.length` (no backtracking regexes).
+ */
+function unknownValueMarker(value: string): string | undefined {
+  let s = value.trim();
+  if (s.length >= 2 && s.charCodeAt(0) === 0x28 && s.charCodeAt(s.length - 1) === 0x29) {
+    s = s.slice(1, -1).trim();
+  }
+  if (s.length < 4 || s.length > 5 || s.charCodeAt(0) !== 0x3a) return undefined;
+  return UNKNOWN_VALUE_MARKERS.get(s.toLowerCase());
+}
+
+/** Plain text, expanding a standalone DataCite unknown-value code to its marker. */
+const plainTextOrUnknown = (value: unknown): string | undefined => {
+  const s = plainText(value);
+  return s === undefined ? undefined : (unknownValueMarker(s) ?? s);
+};
+
+const combineMarkers = (first: string, second: string): string =>
+  first === second ? first : `${first}, ${second}`;
+
+/**
+ * Expands unknown-value codes in a person's display name: a standalone code
+ * becomes its marker; in a two-part `"Family, Given"` name, identical codes
+ * collapse to one marker, distinct codes list both, and a code paired with a
+ * real name drops the code side.
+ */
+function formatPersonName(value: string): string {
+  const whole = unknownValueMarker(value);
+  if (whole) return whole;
+  const comma = value.indexOf(',');
+  if (comma === -1 || value.indexOf(',', comma + 1) !== -1) return value;
+  const left = value.slice(0, comma).trim();
+  const right = value.slice(comma + 1).trim();
+  const leftMarker = unknownValueMarker(left);
+  const rightMarker = unknownValueMarker(right);
+  if (leftMarker && rightMarker) return combineMarkers(leftMarker, rightMarker);
+  if (leftMarker) return right || leftMarker;
+  if (rightMarker) return left || rightMarker;
+  return value;
+}
+
+/**
+ * Resolves a person's `name`, `givenName`, and `familyName` identically for
+ * `mapPerson` and `mapWorkRow`: falls back from `raw.name` to `[givenName, familyName]`,
+ * expands unknown-value codes in `name`, and omits code-only `givenName`/`familyName`.
+ */
+function resolvePersonNames(raw: RawCreator): {
+  familyName?: string;
+  givenName?: string;
+  name?: string;
+} {
+  const rawGiven = plainText(raw.givenName);
+  const rawFamily = plainText(raw.familyName);
+  const givenMarker = rawGiven ? unknownValueMarker(rawGiven) : undefined;
+  const familyMarker = rawFamily ? unknownValueMarker(rawFamily) : undefined;
+  const givenName = givenMarker ? undefined : rawGiven;
+  const familyName = familyMarker ? undefined : rawFamily;
+
+  const rawName = plainText(raw.name);
+  let name: string | undefined;
+  if (rawName !== undefined) {
+    name = formatPersonName(rawName);
+  } else if (givenName !== undefined || familyName !== undefined) {
+    name = [givenName, familyName].filter(Boolean).join(' ');
+  } else if (givenMarker && familyMarker) {
+    name = combineMarkers(givenMarker, familyMarker);
+  } else {
+    name = givenMarker ?? familyMarker;
+  }
+
+  return {
+    ...opt('name', name),
+    ...opt('givenName', givenName),
+    ...opt('familyName', familyName),
+  };
+}
+
 /** A publisher name from its plain-string or object form: the record's and each related item's. */
 const publisherText = (publisher: RawPublisher | string | null | undefined): string | undefined =>
-  plainText(typeof publisher === 'string' ? publisher : publisher?.name);
+  plainTextOrUnknown(typeof publisher === 'string' ? publisher : publisher?.name);
 
 const publisherName = (attributes: RawDoiAttributes): string | undefined =>
   publisherText(attributes.publisher);
@@ -130,7 +232,7 @@ export function mapWorkRow(
   const a = record.attributes;
   const clientId = record.relationships?.client?.data?.id;
   const client = clientId ? clients.get(clientId) : undefined;
-  const creators = (a.creators ?? []).flatMap((c) => plainText(c.name) ?? []);
+  const creators = (a.creators ?? []).flatMap((c) => resolvePersonNames(c).name ?? []);
   const descriptions = a.descriptions ?? [];
   const description = plainText(
     (
@@ -187,11 +289,9 @@ export interface Person {
   otherIdentifiers: Array<{ identifier: string; scheme?: string }>;
 }
 
-/** A creator or contributor: its names and affiliation names as {@link plainText}, its identifiers as deposited. */
+/** A creator or contributor: names with unknown-value codes expanded (code-only given/family omitted), affiliations as {@link plainText}, identifiers as deposited. */
 function mapPerson(raw: RawCreator, withRole: boolean): Person | undefined {
-  const givenName = plainText(raw.givenName);
-  const familyName = plainText(raw.familyName);
-  const name = plainText(raw.name) ?? [givenName, familyName].filter(Boolean).join(' ');
+  const { name, givenName, familyName } = resolvePersonNames(raw);
   if (!name) return;
   let orcid: string | undefined;
   const otherIdentifiers: Person['otherIdentifiers'] = [];
@@ -408,7 +508,7 @@ export function mapWork(
     ...opt('landingUrl', text(a.url)),
     ...(contentUrls.length > 0 && { contentUrls }),
     titles: (a.titles ?? []).flatMap((t) => {
-      const title = plainText(t.title);
+      const title = plainTextOrUnknown(t.title);
       return title
         ? [{ title, ...opt('titleType', text(t.titleType)), ...opt('lang', text(t.lang)) }]
         : [];
@@ -524,7 +624,7 @@ export function mapWork(
             ...opt('relatedItemType', text(item.relatedItemType)),
             ...opt('identifier', text(item.relatedItemIdentifier?.relatedItemIdentifier)),
             ...opt('identifierType', text(item.relatedItemIdentifier?.relatedItemIdentifierType)),
-            ...opt('title', item.titles?.map((t) => plainText(t.title)).find(Boolean)),
+            ...opt('title', item.titles?.map((t) => plainTextOrUnknown(t.title)).find(Boolean)),
             ...opt('volume', text(item.volume)),
             ...opt('issue', text(item.issue)),
             ...opt('number', text(item.number)),
