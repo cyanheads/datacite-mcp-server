@@ -71,10 +71,10 @@ const PART2 = '10.5061/dryad.8515/2';
 const ARTICLE = '10.1016/j.jag.2021.102408';
 
 const ROOT_FIELDS =
-  'doi,titles,types,publicationYear,citationCount,versionCount,client,relatedIdentifiers,relatedItems,referenceCount,versionOfCount,partCount,partOfCount';
+  'doi,titles,types,publicationYear,version,citationCount,versionCount,client,relatedIdentifiers,relatedItems,referenceCount,versionOfCount,partCount,partOfCount';
 const REVERSE_FIELDS =
-  'doi,titles,types,publicationYear,citationCount,versionCount,client,relatedIdentifiers,relatedItems';
-const NODE_FIELDS = 'doi,titles,types,publicationYear,citationCount,versionCount,client';
+  'doi,titles,types,publicationYear,version,citationCount,versionCount,client,relatedIdentifiers,relatedItems';
+const NODE_FIELDS = 'doi,titles,types,publicationYear,version,citationCount,versionCount,client';
 const NODE_WITH_RELATIONS_FIELDS = `${NODE_FIELDS},relatedIdentifiers,relatedItems`;
 const CITATION_KEBAB =
   'cites,is-cited-by,references,is-referenced-by,is-supplement-to,is-supplemented-by';
@@ -671,7 +671,7 @@ describe('Event Data offset continuations', () => {
     expect(reverseReads()).toHaveLength(1);
   });
 
-  it.each([{ include_event_data: false }, { relation_types: ['HasPart'] }])(
+  it.each([{ include_event_data: false }, { relation_types: ['HasVersion'] }])(
     'does not claim progress after a skipped read %j',
     async (options) => {
       initServices(offsetRoutes(eventList()));
@@ -839,10 +839,10 @@ describe('a DataCite root', () => {
     );
     expect(text).toContain('## Nodes (4)');
     expect(text).toContain(
-      `| ${PPAT} | DOI | false | 1 | true | 2009 | Text | Not available | 7 | 0 | A new malaria agent in African hominids |`,
+      `| ${PPAT} | DOI | false | 1 | true | 2009 | Text | Not available | Not available | 7 | 0 | A new malaria agent in African hominids |`,
     );
     expect(text).toContain(
-      `| ${PART2} | DOI | true | 1 | true | 2011 | Dataset | dryad.dryad | 0 | 0 | Data from: A new malaria agent in African hominids. — file 2 |`,
+      `| ${PART2} | DOI | true | 1 | true | 2011 | Dataset | dryad.dryad | Not available | 0 | 0 | Data from: A new malaria agent in African hominids. — file 2 |`,
     );
     expect(text).toContain(
       '## Coverage\n- **Own metadata:** ok · 1 asserted relations\n- **Reverse metadata:** ok · fetched 2 of 2 records\n- **Event Data:** ok · scope both_sides · total 3 · fetched 3 · kept 3',
@@ -1000,7 +1000,7 @@ describe('a DataCite root', () => {
     const text = contentText(result);
     expect(text).toContain('**Title:** Hub record · ');
     expect(text).toContain(
-      '| https://example.org/protocol | URL | — | 1 | false | Not available | Not available | Not available | Not available | Not available | Not available |',
+      '| https://example.org/protocol | URL | — | 1 | false | Not available | Not available | Not available | Not available | Not available | Not available | Not available |',
     );
     expect(text).toContain('| Tab \\| separated |');
   });
@@ -1018,7 +1018,7 @@ describe('a DataCite root', () => {
     const out = output(result);
     // No version DOIs and nothing cut short: the count has no cause this call can name.
     const notice =
-      "No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. Every source was read in full, so DataCite's count includes citations no edge records.";
+      "No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. Every source was read in full, so DataCite's count includes citations no edge records.";
     expect(out).toMatchObject({ edges: [], notice });
     expect(out.nodes).toEqual([
       expect.objectContaining({ id: '10.5555/lonely', depth: 0, hydrated: true }),
@@ -1036,7 +1036,7 @@ describe('a DataCite root', () => {
   });
 
   const noRelations =
-    'No relations were found in DataCite metadata. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.';
+    'No relations were found in DataCite metadata. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.';
 
   it.each([
     {
@@ -1049,7 +1049,7 @@ describe('a DataCite root', () => {
       name: 'does not answer',
       input: {},
       events: rateLimitResponse,
-      notice: `${noRelations} Event Data did not answer, so harvested citation links (mostly from journal articles) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.`,
+      notice: `${noRelations} Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.`,
     },
   ])(
     'names only DataCite metadata as searched when Event Data $name',
@@ -1147,7 +1147,7 @@ describe('a journal-article root', () => {
         kept: 2,
       },
     });
-    const notice = `${eventRecovery(ARTICLE, 3)} ${ARTICLE} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, the DataCite works its own reference list cites.`;
+    const notice = `${eventRecovery(ARTICLE, 3)} ${ARTICLE} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, its outgoing links to confirmed DataCite works.`;
     expect(out.notice).toBe(notice);
     // The dropped Crossref objects never spent the node budget: 3 nodes fit max_nodes 3.
     expect(out).not.toHaveProperty('truncated');
@@ -1206,7 +1206,7 @@ describe('a journal-article root', () => {
       status: 'skipped',
       detail: 'include_event_data is false.',
     });
-    const notice = `${ARTICLE} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. No relations were found in DataCite metadata. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.`;
+    const notice = `${ARTICLE} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. No relations were found in DataCite metadata. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.`;
     expect(out.notice).toBe(notice);
     const text = contentText(result);
     expect(text).toContain(`> ${notice}`);
@@ -1229,7 +1229,7 @@ describe('a journal-article root', () => {
     const out = output(result);
     expect(out.root).toEqual({ doi: unknown, isDataCiteDoi: false });
     expect(out.nodes).toEqual([{ id: unknown, idType: 'DOI', depth: 0, hydrated: false }]);
-    const notice = `DataCite holds no public record for ${unknown}, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, the DataCite works its own reference list cites. datacite_get_work says whether another agency registered it, no agency did, or it is a DataCite DOI without public metadata. No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.`;
+    const notice = `DataCite holds no public record for ${unknown}, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, its outgoing links to confirmed DataCite works. datacite_get_work says whether another agency registered it, no agency did, or it is a DataCite DOI without public metadata. No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.`;
     expect(out.notice).toBe(notice);
     const text = contentText(result);
     expect(text).toContain(`> ${notice}`);
@@ -1272,6 +1272,50 @@ describe('depth 2', () => {
     expect(markdownText(contentText(result))).toContain('Title: Root <i>');
     expect(markdownText(contentText(result))).toContain('First &lt;i&gt;');
     expect(markdownText(contentText(result))).toContain('Second T < 5 and p > 0');
+  });
+
+  it('expands DataCite Appendix 3 unknown-value codes in root and node titles on both surfaces without Markdown escapes', async () => {
+    const root = record(ROOT, {
+      titles: [{ title: '(:Unav)' }],
+      relatedIdentifiers: [
+        { relationType: 'HasPart', relatedIdentifier: PART1, relatedIdentifierType: 'DOI' },
+        {
+          relationType: 'HasPart',
+          relatedIdentifier: '10.5555/literal',
+          relatedIdentifierType: 'DOI',
+        },
+      ],
+    });
+    const first = record(PART1, {
+      titles: [{ title: ':none' }],
+      relatedIdentifiers: [
+        { relationType: 'HasPart', relatedIdentifier: PART2, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    const second = record(PART2, { titles: [{ title: '(:TBA)' }] });
+    const literal = record('10.5555/literal', { titles: [{ title: '(:unkn) unknown' }] });
+    initServices([
+      { match: rootRead(ROOT), respond: json(doiList([root])) },
+      { match: reverseRead([ROOT]), respond: json(emptyDoiList()) },
+      { match: reverseRead([PART1, '10.5555/literal']), respond: json(emptyDoiList()) },
+      { match: idsRead, respond: byIds([first, literal, second]) },
+    ]);
+    const result = await run({ doi: ROOT, depth: 2, include_event_data: false });
+    const out = output(result);
+    const unav = 'Unknown value (:unav — value unavailable, possibly unknown)';
+    const none = 'Unknown value (:none — never had a value, never will)';
+    const tba = 'Unknown value (:tba — to be assigned or announced later)';
+    expect(out.root.title).toBe(unav);
+    expect(out.nodes.find((n) => n.id === ROOT)?.title).toBe(unav);
+    expect(out.nodes.find((n) => n.id === PART1)?.title).toBe(none);
+    expect(out.nodes.find((n) => n.id === PART2)?.title).toBe(tba);
+    expect(out.nodes.find((n) => n.id === '10.5555/literal')?.title).toBe('(:unkn) unknown');
+    const raw = contentText(result);
+    expect(raw).toContain(`**Title:** ${unav} · `);
+    expect(raw).toContain(`| ${none} |`);
+    expect(raw).toContain(`| ${tba} |`);
+    expect(raw).toContain('| (:unkn) unknown |');
+    expect(raw).not.toContain('\\');
   });
   const PART1_WITH_RELATIONS = dryad8515Part(1);
   PART1_WITH_RELATIONS.attributes.relatedIdentifiers?.push(
@@ -1476,6 +1520,7 @@ describe('depth 2', () => {
     const { http } = initServices([
       { match: rootRead(ROOT), respond: fixtureResponse('datacite/graph/root-dryad-8515.json') },
       { match: reverseRead([ROOT], ['IsPartOf']), respond: paged(dryad8515ReversePage().data) },
+      { match: eventsRead, respond: json(eventList()) },
       {
         match: reverseRead([PART1, PART2], ['IsPartOf']),
         respond: json(doiList([subpart, derived])),
@@ -1506,7 +1551,10 @@ describe('depth 2', () => {
     const text = contentText(result);
     expect(text).toContain(`- ${PART1} —HasPart→ 10.5555/file-a [metadata]`);
     expect(text).toContain(`- 10.5555/file-b —IsPartOf→ ${PART2} [reverse_metadata]`);
-    expect(requestUrls(http).some((url) => url.pathname === '/events')).toBe(false);
+    const eventUrls = requestUrls(http).filter((url) => url.pathname === '/events');
+    expect(eventUrls).toHaveLength(1);
+    expect(eventUrls[0]?.searchParams.get('doi')).toBe(ROOT);
+    expect(eventUrls[0]?.searchParams.get('relation-type-id')).toBe('has-part,is-part-of');
   });
 
   /** A hub whose 12 DataCite spokes each assert IsPartOf the hub. */
@@ -1629,7 +1677,7 @@ describe('depth 2', () => {
       maxNodes: 100,
       relationTypes: ['HasPart'],
       // The query the reverse read sent: HasPart reads the spokes asserting IsPartOf the hub.
-      notice: `99 of 100 related identifiers fit max_nodes=100 (the maximum); pass query ${reverseQuery(['10.5555/wide-hub'], ['IsPartOf'])} to datacite_search_works to list the DataCite records that point at this DOI. The first hop filled max_nodes=100, so the second hop was not expanded and the relations of 99 DataCite neighbours went untraced; ${noRoom} trace a neighbour directly to follow its relations.`,
+      notice: `99 of 100 related identifiers fit max_nodes=100 (the maximum); pass query ${reverseQuery(['10.5555/wide-hub'], ['IsPartOf'])} to datacite_search_works to list matching DataCite records (which can include non-paired matches because DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries). The first hop filled max_nodes=100, so the second hop was not expanded and the relations of 99 DataCite neighbours went untraced; ${noRoom} trace a neighbour directly to follow its relations.`,
     },
   ])('$name', async ({ spokes, maxNodes, relationTypes, notice }) => {
     const hub = '10.5555/wide-hub';
@@ -1802,12 +1850,13 @@ describe('the node cap', () => {
     const { http } = initServices([
       { match: rootRead(hub), respond: json(doiList([record(hub)])) },
       { match: reverseRead([hub], ['IsPartOf']), respond: paged(spokesOf(hub, 101)) },
+      { match: eventsRead, respond: json(eventList()) },
     ]);
     const result = await run({ doi: hub, max_nodes: 100, relation_types: ['HasPart'] });
     const out = output(result);
     // The query the reverse read sent (IsPartOf), named once: the cap step points back at it.
     const query = reverseQuery([hub], ['IsPartOf']);
-    const notice = `This call read 100 of the 101 DataCite records that point at this DOI with the requested relation_types (at most 100 per call); pass query ${query} to datacite_search_works to list them all. 99 of 100 related identifiers fit max_nodes=100 (the maximum); pass the query above to datacite_search_works to list the DataCite records that point at this DOI.`;
+    const notice = `This call read 100 of 101 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call); pass query ${query} to datacite_search_works to list all matching records (which can include non-paired matches). 99 of 100 related identifiers fit max_nodes=100 (the maximum); pass the query above to datacite_search_works to list matching DataCite records (which can include non-paired matches).`;
     expect(out).toMatchObject({ truncated: true, shown: 100, cap: 100, notice });
     expect(out.notice?.split(query)).toHaveLength(2);
     expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 101, fetched: 100 });
@@ -1996,7 +2045,7 @@ describe('large reverse records', () => {
     const result = await run({ doi: DATASET, relation_types: ['issourceof'] });
     const out = output(result);
     expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 9262, fetched: 10 });
-    const notice = `The DataCite records that point at this DOI are large (the first 10 list 40,000 related identifiers between them), so this call read 10 of the 9,262 rather than up to 100; pass query ${reverseQuery([DATASET], ['IsDerivedFrom'])} to datacite_search_works to list them all.`;
+    const notice = `The DataCite records matching the reverse query for this DOI are large (the first 10 list 40,000 related identifiers between them), so this call read 10 of 9,262 matching records (an upper bound under relation_types — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries) rather than up to 100; pass query ${reverseQuery([DATASET], ['IsDerivedFrom'])} to datacite_search_works to list all matching records (which can include non-paired matches).`;
     expect(out.notice).toBe(notice);
     expect(contentText(result)).toContain(`> ${notice}`);
     expect(
@@ -2074,7 +2123,7 @@ describe('the reverse-read shortfall', () => {
   /** A journal article DataCite holds a linking copy of: its graph is the records pointing at it. */
   const NUMPY = '10.1038/s41586-020-2649-2';
   const notDataCite = (doi: string) =>
-    `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, the DataCite works its own reference list cites.`;
+    `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it and, from Event Data, its outgoing links to confirmed DataCite works.`;
   /** `count` DataCite records asserting `relationType` on `doi`. */
   const pointing = (doi: string, relationType: string, count: number, prefix: string) =>
     Array.from({ length: count }, (_, i) =>
@@ -2124,7 +2173,7 @@ describe('the reverse-read shortfall', () => {
     expect(out).not.toHaveProperty('truncated');
     expectNotice(
       result,
-      `${notDataCite(NUMPY)} This call read 100 of the 129 DataCite records that point at this DOI with the requested relation_types (at most 100 per call); pass query ${reverseQuery([NUMPY], ['IsSupplementTo'])} to datacite_search_works to list them all.`,
+      `${notDataCite(NUMPY)} This call read 100 of 129 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call); pass query ${reverseQuery([NUMPY], ['IsSupplementTo'])} to datacite_search_works to list all matching records (which can include non-paired matches).`,
     );
   });
 
@@ -2161,7 +2210,9 @@ describe('the reverse-read shortfall', () => {
       expect(out).toMatchObject({ truncated: true, shown: maxNodes, cap: maxNodes });
       expectNotice(
         result,
-        `${notDataCite(NUMPY)} This call read 100 of the ${total} DataCite records that point at this DOI${relationTypes ? ' with the requested relation_types' : ''} (at most 100 per call); pass query ${reverseQuery([NUMPY], reverseTypes)} to datacite_search_works to list them all. ${cap}`,
+        relationTypes
+          ? `${notDataCite(NUMPY)} This call read 100 of ${total} DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call); pass query ${reverseQuery([NUMPY], reverseTypes)} to datacite_search_works to list all matching records (which can include non-paired matches). ${cap}`
+          : `${notDataCite(NUMPY)} This call read 100 of the ${total} DataCite records that point at this DOI (at most 100 per call); pass query ${reverseQuery([NUMPY], reverseTypes)} to datacite_search_works to list them all. ${cap}`,
       );
     },
   );
@@ -2176,7 +2227,7 @@ describe('the reverse-read shortfall', () => {
     expect(output(result).edges).toEqual([]);
     expectNotice(
       result,
-      `${notDataCite(NUMPY)} No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist. This call read 100 of the 150 DataCite records that point at this DOI with the requested relation_types (at most 100 per call); pass query ${reverseQuery([NUMPY], ['IsSupplementTo'])} to datacite_search_works to list them all.`,
+      `${notDataCite(NUMPY)} No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist. This call read 100 of 150 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call); pass query ${reverseQuery([NUMPY], ['IsSupplementTo'])} to datacite_search_works to list all matching records (which can include non-paired matches).`,
     );
   });
 
@@ -2188,7 +2239,7 @@ describe('the reverse-read shortfall', () => {
     expect(output(result)).toMatchObject({ truncated: true, shown: 100, cap: 100 });
     expectNotice(
       result,
-      `${notDataCite(long)} This call read 100 of the 150 DataCite records that point at this DOI with the requested relation_types (at most 100 per call). 99 of 100 related identifiers fit max_nodes=100 (the maximum).`,
+      `${notDataCite(long)} This call read 100 of 150 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call). 99 of 100 related identifiers fit max_nodes=100 (the maximum).`,
     );
     expect(contentText(result)).not.toContain('pass query');
   });
@@ -2218,7 +2269,7 @@ describe('the reverse-read shortfall', () => {
       expect(output(result).coverage.reverseMetadata).toMatchObject({ total: 150, fetched: 100 });
       expectNotice(
         result,
-        `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. This call read 100 of the 150 DataCite records that point at this DOI with the requested relation_types (at most 100 per call)${named ? `; pass query ${query} to datacite_search_works to list them all` : ''}.`,
+        `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. This call read 100 of 150 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call)${named ? `; pass query ${query} to datacite_search_works to list all matching records (which can include non-paired matches)` : ''}.`,
       );
     },
   );
@@ -2253,7 +2304,7 @@ describe('the reverse-read shortfall', () => {
       // No citation type is requested, so Event Data is not read.
       expectNotice(
         result,
-        `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. This call read 100 of the 150 DataCite records that point at this DOI with the requested relation_types (at most 100 per call)${named ? `; pass query ${query} to datacite_search_works to list them all` : ''}.`,
+        `${doi} is not a DataCite DOI, so it has no DataCite metadata of its own; edges shown are DataCite records that point at it. This call read 100 of 150 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call)${named ? `; pass query ${query} to datacite_search_works to list all matching records (which can include non-paired matches)` : ''}.`,
       );
     },
   );
@@ -2268,6 +2319,267 @@ describe('the reverse-read shortfall', () => {
     });
     expect(output(result).notice).not.toContain('This call read');
     expect(contentText(result)).not.toContain('This call read');
+  });
+});
+
+describe('node version string', () => {
+  it('requests version in fields[dois] across root, reverse, frontier, and ids= calls, populates nodes[].version, keeps root unchanged, and renders an escaped version column', async () => {
+    const concept = '10.5281/zenodo.4448355';
+    const v1 = '10.5281/zenodo.4448356';
+    const v2 = '10.5281/zenodo.6342069';
+    const v3 = '10.5281/zenodo.7000000';
+    const rootRec = record(
+      concept,
+      {
+        titles: [{ title: 'akpetty/NESOSIM: Version 1.1' }],
+        version: 'v1.1.1',
+        relatedIdentifiers: [
+          { relationType: 'HasVersion', relatedIdentifier: v1, relatedIdentifierType: 'DOI' },
+        ],
+      },
+      'cern.zenodo',
+    );
+    const v1Rec = record(
+      v1,
+      {
+        titles: [{ title: 'akpetty/NESOSIM: Version 1.1' }],
+        version: '  v1.1  ',
+        relatedIdentifiers: [
+          { relationType: 'IsVersionOf', relatedIdentifier: concept, relatedIdentifierType: 'DOI' },
+          { relationType: 'HasVersion', relatedIdentifier: v3, relatedIdentifierType: 'DOI' },
+        ],
+      },
+      'cern.zenodo',
+    );
+    const v2Rec = record(
+      v2,
+      {
+        titles: [{ title: 'akpetty/NESOSIM: Version 1.1' }],
+        version: 'v1.2 | beta\nrc1',
+        relatedIdentifiers: [
+          { relationType: 'IsVersionOf', relatedIdentifier: concept, relatedIdentifierType: 'DOI' },
+        ],
+      },
+      'cern.zenodo',
+    );
+    const v3Rec = record(
+      v3,
+      {
+        titles: [{ title: 'akpetty/NESOSIM: Version 1.1' }],
+        version: 'v1.3',
+      },
+      'cern.zenodo',
+    );
+    const { http } = initServices([
+      { match: rootRead(concept), respond: json(doiList([rootRec])) },
+      { match: reverseRead([concept], ['IsVersionOf']), respond: json(doiList([v2Rec])) },
+      { match: reverseRead([v1, v2], ['IsVersionOf']), respond: json(emptyDoiList()) },
+      { match: idsRead, respond: byIds([v1Rec, v2Rec, v3Rec]) },
+    ]);
+    const result = await run({
+      doi: concept,
+      depth: 2,
+      relation_types: ['HasVersion'],
+      include_event_data: false,
+    });
+    const out = output(result);
+    // output.root stays unchanged (no version field, like citationCount/versionCount).
+    expect(out.root).not.toHaveProperty('version');
+    expect(out.nodes.find((n) => n.id === concept)).toMatchObject({
+      depth: 0,
+      hydrated: true,
+      version: 'v1.1.1',
+    });
+    expect(out.nodes.find((n) => n.id === v1)).toMatchObject({
+      depth: 1,
+      hydrated: true,
+      version: 'v1.1',
+    });
+    expect(out.nodes.find((n) => n.id === v2)).toMatchObject({
+      depth: 1,
+      hydrated: true,
+      version: 'v1.2 | beta\nrc1',
+    });
+    expect(out.nodes.find((n) => n.id === v3)).toMatchObject({
+      depth: 2,
+      hydrated: true,
+      version: 'v1.3',
+    });
+
+    const text = contentText(result);
+    expect(text).toContain(
+      '| id | idType | DataCite | depth | hydrated | year | type | repository | version | citations | versions | title |',
+    );
+    expect(text).toContain('| cern.zenodo | v1.1.1 |');
+    expect(text).toContain('| cern.zenodo | v1.1 |');
+    expect(text).toContain('| cern.zenodo | v1.2 \\| beta rc1 |');
+    expect(text).toContain('| cern.zenodo | v1.3 |');
+
+    const doiUrls = requestUrls(http).filter((url) => url.pathname === '/dois');
+    expect(doiUrls.length).toBeGreaterThanOrEqual(4);
+    for (const url of doiUrls) {
+      const fields = url.searchParams.get('fields[dois]')?.split(',') ?? [];
+      expect(fields).toContain('version');
+    }
+  });
+
+  it('omits version when absent, null, blank, or unhydrated and renders Not available in the table', async () => {
+    const hub = '10.5555/ver-hub';
+    const absent = '10.5555/ver-absent';
+    const nulled = '10.5555/ver-null';
+    const blank = '10.5555/ver-blank';
+    const leaf = 'https://example.org/spec';
+    const rootRec = record(hub, {
+      version: null,
+      relatedIdentifiers: [
+        { relationType: 'HasVersion', relatedIdentifier: absent, relatedIdentifierType: 'DOI' },
+        { relationType: 'HasVersion', relatedIdentifier: nulled, relatedIdentifierType: 'DOI' },
+        { relationType: 'HasVersion', relatedIdentifier: blank, relatedIdentifierType: 'DOI' },
+        { relationType: 'HasVersion', relatedIdentifier: leaf, relatedIdentifierType: 'URL' },
+      ],
+    });
+    initServices([
+      { match: rootRead(hub), respond: json(doiList([rootRec])) },
+      { match: reverseRead([hub], ['IsVersionOf']), respond: json(emptyDoiList()) },
+      {
+        match: idsRead,
+        respond: byIds([
+          record(absent, { titles: [{ title: 'Absent' }] }),
+          record(nulled, { titles: [{ title: 'Nulled' }], version: null }),
+          record(blank, { titles: [{ title: 'Blank' }], version: '   ' }),
+        ]),
+      },
+    ]);
+    const result = await run({
+      doi: hub,
+      relation_types: ['HasVersion'],
+      include_event_data: false,
+    });
+    const out = output(result);
+    for (const id of [hub, absent, nulled, blank, leaf]) {
+      expect(out.nodes.find((n) => n.id === id)).not.toHaveProperty('version');
+    }
+    const text = contentText(result);
+    expect(text).toContain(
+      `| ${leaf} | URL | — | 1 | false | Not available | Not available | Not available | Not available | Not available | Not available | Not available |`,
+    );
+    expect(text).toContain(
+      `| ${blank} | DOI | true | 1 | true | Not available | Not available | dryad.dryad | Not available | Not available | Not available | Blank |`,
+    );
+  });
+});
+
+describe('flat-indexed reverse relation totals', () => {
+  const FLAT_CAVEAT =
+    'DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries';
+
+  it('documents reverseMetadata.total, secondHop.total, and notice as flat-indexed upper bounds under relation_types', () => {
+    const coverageShape = traceRelationsTool.output.shape.coverage.shape.reverseMetadata.shape;
+    const totalDesc = coverageShape.total.description ?? '';
+    const secondHopDesc = coverageShape.secondHop.unwrap().shape.total.description ?? '';
+    const noticeDesc = traceRelationsTool.enrichment?.notice?.description ?? '';
+    for (const desc of [totalDesc, secondHopDesc, noticeDesc]) {
+      expect(desc).toContain('upper bound');
+      expect(desc).toContain('relatedIdentifiers');
+      expect(desc).toContain('relatedItems');
+      expect(desc).toContain('flat');
+    }
+    expect(noticeDesc).toContain('non-paired');
+  });
+
+  it('qualifies the shortfall notice and search query caveat under relation_types while keeping total numeric', async () => {
+    const concept = '10.5281/zenodo.592536';
+    const versions = Array.from({ length: 98 }, (_, i) =>
+      record(
+        `10.5281/zenodo.${100000 + i}`,
+        {
+          relatedIdentifiers: [
+            {
+              relationType: 'IsVersionOf',
+              relatedIdentifier: concept,
+              relatedIdentifierType: 'DOI',
+            },
+          ],
+        },
+        'cern.zenodo',
+      ),
+    );
+    // Two records that match the flat-indexed reverse query on different entries (Requires on concept + IsVersionOf another).
+    const nonPaired = [17218872, 17218596].map((n) =>
+      record(
+        `10.5281/zenodo.${n}`,
+        {
+          relatedIdentifiers: [
+            { relationType: 'Requires', relatedIdentifier: concept, relatedIdentifierType: 'DOI' },
+            {
+              relationType: 'IsVersionOf',
+              relatedIdentifier: '10.5281/zenodo.9999999',
+              relatedIdentifierType: 'DOI',
+            },
+          ],
+        },
+        'cern.zenodo',
+      ),
+    );
+    initServices([
+      { match: rootRead(concept), respond: json(doiList([record(concept, {}, 'cern.zenodo')])) },
+      {
+        match: reverseRead([concept], ['IsVersionOf']),
+        respond: paged([...versions, ...nonPaired], 105),
+      },
+    ]);
+    const result = await run({
+      doi: concept,
+      relation_types: ['HasVersion'],
+      max_nodes: 100,
+      include_event_data: false,
+    });
+    const out = output(result);
+    expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 105, fetched: 100 });
+    expect(out.edges).toHaveLength(98);
+    const query = reverseQuery([concept], ['IsVersionOf']);
+    const notice = `This call read 100 of 105 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — ${FLAT_CAVEAT}; at most 100 per call); pass query ${query} to datacite_search_works to list all matching records (which can include non-paired matches).`;
+    expect(out.notice).toBe(notice);
+    expect(contentText(result)).toContain(`> ${notice}`);
+  });
+
+  it('qualifies the large-records notice on the second hop under relation_types', async () => {
+    const collection = '10.5555/flat-collection';
+    const memberId = '10.5555/flat-member';
+    const member = record(memberId, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: collection, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    const heavySecondHop = Array.from({ length: 100 }, (_, i) =>
+      record(`10.5555/heavy-${String(i + 1).padStart(3, '0')}`, {
+        relatedIdentifiers: [
+          { relationType: 'IsPartOf', relatedIdentifier: memberId, relatedIdentifierType: 'DOI' },
+          ...Array.from({ length: 1_500 }, (__, j) => ({
+            relationType: 'References',
+            relatedIdentifier: `10.5555/ref-${j}`,
+            relatedIdentifierType: 'DOI',
+          })),
+        ],
+      }),
+    );
+    initServices([
+      { match: rootRead(collection), respond: json(doiList([record(collection)])) },
+      { match: reverseRead([collection], ['IsPartOf']), respond: paged([member]) },
+      { match: reverseRead([memberId], ['IsPartOf']), respond: paged(heavySecondHop, 500) },
+      { match: idsRead, respond: byIds([member]) },
+    ]);
+    const result = await run({
+      doi: collection,
+      depth: 2,
+      relation_types: ['HasPart'],
+      include_event_data: false,
+    });
+    const out = output(result);
+    expect(out.coverage.reverseMetadata.secondHop).toEqual({ total: 500, fetched: 10 });
+    const notice = `The DataCite records matching the reverse query for the neighbours the second hop expanded are large (the first 10 list 15,010 related identifiers between them), so the second hop read 10 of 500 matching records (an upper bound under relation_types — ${FLAT_CAVEAT}) rather than up to 100.`;
+    expect(out.notice).toBe(notice);
+    expect(contentText(result)).toContain(`> ${notice}`);
   });
 });
 
@@ -2615,7 +2927,7 @@ describe('the citation-count notice', () => {
     { match: idsRead, respond: byIds([]) },
   ];
   const noRelations =
-    'No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.';
+    'No relations were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.';
 
   it('names the Event Data events left unread, and the per-type calls that read more', async () => {
     initServices(
@@ -2657,7 +2969,7 @@ describe('the citation-count notice', () => {
     initServices(citedRoutes({ attributes: { citationCount: 3 } }));
     const result = await run({ doi: CITED, include_event_data: false });
     const notice =
-      'No relations were found in DataCite metadata. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. Event Data, the source of most citation links, was not read (include_event_data is false).';
+      'No relations were found in DataCite metadata. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. Event Data, the source of most citation links, was not read (include_event_data is false).';
     expect(output(result).notice).toBe(notice);
     expect(contentText(result)).toContain(`> ${notice}`);
   });
@@ -2668,7 +2980,7 @@ describe('the citation-count notice', () => {
     );
     const result = await run({ doi: CITED, relation_types: ['IsSupplementTo'] });
     const notice =
-      'No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. relation_types leaves out the citation types IsCitedBy and IsReferencedBy.';
+      'No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist. DataCite records 3 citations for this DOI; 0 are shown. relation_types leaves out the citation types IsCitedBy and IsReferencedBy.';
     expect(output(result).notice).toBe(notice);
     expect(contentText(result)).toContain(`> ${notice}`);
   });
@@ -2704,7 +3016,7 @@ describe('the citation-count notice', () => {
     const out = output(result);
     expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 150, fetched: 100 });
     // Without the cause, "Every source was read in full" would claim a complete read.
-    const notice = `No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist. This call read 100 of the 150 DataCite records that point at this DOI with the requested relation_types (at most 100 per call); pass query ${reverseQuery([CITED], ['Cites', 'References', 'IsSupplementedBy'])} to datacite_search_works to list them all. DataCite records 5 citations for this DOI; 0 are shown. Not every DataCite record that points at this DOI was read.`;
+    const notice = `No relations of the requested relation_types were found in DataCite metadata or Event Data. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist. This call read 100 of 150 DataCite records matching the reverse query for this DOI and relation_types (an upper bound — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries; at most 100 per call); pass query ${reverseQuery([CITED], ['Cites', 'References', 'IsSupplementedBy'])} to datacite_search_works to list all matching records (which can include non-paired matches). DataCite records 5 citations for this DOI; 0 are shown. Not every DataCite record that points at this DOI was read.`;
     expect(out.notice).toBe(notice);
     expect(out.notice?.match(/150/g)).toHaveLength(1);
     expect(contentText(result)).toContain(`> ${notice}`);
@@ -2787,9 +3099,11 @@ describe('relation_types and Event Data', () => {
     const text = contentText(result);
     expect(text).toContain(`- ${PART1} —IsPartOf→ ${ROOT} [reverse_metadata]`);
     expect(text).not.toContain('No relations');
-    // Event Data holds a DataCite root's links on both sides: Cites reaches it from the citing side.
+    // Event Data holds a DataCite root's links on both sides: Cites reaches IsCitedBy, IsPartOf reaches HasPart.
     const events = requestUrls(http).find((url) => url.pathname === '/events');
-    expect(events?.searchParams.get('relation-type-id')).toBe('cites,is-cited-by');
+    expect(events?.searchParams.get('relation-type-id')).toBe(
+      'cites,is-cited-by,has-part,is-part-of',
+    );
   });
 
   it('reads IsPartOf as the root being a part, and matches a type with no inverse on either side', async () => {
@@ -2837,6 +3151,7 @@ describe('relation_types and Event Data', () => {
         match: reverseRead([root], ['HasPart', 'IsPublishedIn']),
         respond: json(doiList([book, section, review])),
       },
+      { match: eventsRead, respond: json(eventList()) },
       { match: idsRead, respond: byIds([]) },
     ]);
     const result = await run({ doi: root, relation_types: ['IsPartOf', 'IsPublishedIn'] });
@@ -2862,7 +3177,8 @@ describe('relation_types and Event Data', () => {
     const text = contentText(result);
     expect(text).toContain(`- 10.5555/book —HasPart→ ${root} [reverse_metadata]`);
     expect(text).toContain(`- 10.5555/review —IsPublishedIn→ ${root} [reverse_metadata]`);
-    expect(requestUrls(http).some((url) => url.pathname === '/events')).toBe(false);
+    const events = requestUrls(http).find((url) => url.pathname === '/events');
+    expect(events?.searchParams.get('relation-type-id')).toBe('has-part,is-part-of');
   });
 
   it('keeps Event Data links on either side of a DataCite root by the type the root sees', async () => {
@@ -2918,18 +3234,17 @@ describe('relation_types and Event Data', () => {
     expect(events?.searchParams.get('relation-type-id')).toBe('references,is-referenced-by');
   });
 
-  it('skips Event Data when relation_types admits no citation type', async () => {
+  it('skips Event Data when relation_types admits no citation or part type', async () => {
     const { http } = initServices([
       { match: rootRead(ROOT), respond: fixtureResponse('datacite/graph/root-dryad-8515.json') },
       { match: reverseRead([ROOT], ['IsReviewedBy']), respond: json(emptyDoiList()) },
     ]);
     const result = await run({ doi: ROOT, relation_types: ['reviews'] });
-    const detail =
-      'relation_types admits no citation relation type, the only kind Event Data carries.';
+    const detail = 'relation_types admits no citation or part relation type read from Event Data.';
     const out = output(result);
     expect(out.coverage.eventData).toEqual({ status: 'skipped', detail });
     const zero =
-      'No relations of the requested relation_types were found in DataCite metadata. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.';
+      'No relations of the requested relation_types were found in DataCite metadata. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.';
     // The root's one citation cannot be shown under this filter, so no citation-count fragment.
     expect(out.notice).toBe(zero);
     const text = contentText(result);
@@ -2955,7 +3270,7 @@ describe('relation_types and Event Data', () => {
   });
 
   const unavailableNotice =
-    'Event Data did not answer, so harvested citation links (mostly from journal articles) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.';
+    'Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.';
 
   it('degrades a rate-limited Event Data read to unavailable with a notice', async () => {
     initServices([{ match: eventsRead, respond: rateLimitResponse() }, ...dryad8515Routes()]);
@@ -3003,6 +3318,596 @@ describe('relation_types and Event Data', () => {
     expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(error.data?.reason).toBeUndefined();
     expect(contentText(result)).toContain('DataCite returned HTTP 400');
+  });
+
+  it('characterizes omitted relation_types: queries only citation types in default and event_offset modes on both root kinds', async () => {
+    const dataciteRoutes = [
+      { match: rootRead(ROOT), respond: fixtureResponse('datacite/graph/root-dryad-8515.json') },
+      { match: reverseRead([ROOT]), respond: json(emptyDoiList()) },
+      { match: eventsRead, respond: json(eventList()) },
+      { match: idsRead, respond: byIds([]) },
+    ];
+    for (const extra of [{}, { event_offset: 0 }]) {
+      const { http } = initServices(dataciteRoutes);
+      const result = await run({ doi: ROOT, ...extra });
+      expect(result.isError).toBeFalsy();
+      const events = requestUrls(http).find((url) => url.pathname === '/events');
+      expect(events?.searchParams.get('doi')).toBe(ROOT);
+      expect(events?.searchParams.get('relation-type-id')).toBe(CITATION_KEBAB);
+      teardownServices();
+    }
+    const nonDataciteRoutes = [
+      { match: rootRead(ARTICLE), respond: json(emptyDoiList()) },
+      { match: reverseRead([ARTICLE]), respond: json(emptyDoiList()) },
+      { match: eventsRead, respond: json(eventList()) },
+      { match: idsRead, respond: byIds([]) },
+    ];
+    for (const extra of [{}, { event_offset: 0 }]) {
+      const { http } = initServices(nonDataciteRoutes);
+      const result = await run({ doi: ARTICLE, ...extra });
+      expect(result.isError).toBeFalsy();
+      const events = requestUrls(http).find((url) => url.pathname === '/events');
+      expect(events?.searchParams.get('subj-id')).toBe(`https://doi.org/${ARTICLE}`);
+      expect(events?.searchParams.get('relation-type-id')).toBe(CITATION_KEBAB);
+      teardownServices();
+    }
+  });
+});
+
+describe('Event Data part relations', () => {
+  const ERA5 = '10.24381/cds.adbb2d47';
+  const NHESS = '10.5194/nhess-22-287-2022';
+  const AMT = '10.5194/amt-15-677-2022';
+  const CHILD = '10.24381/cds.adbb2d47.child';
+  const PARENT = '10.24381/cds.collection';
+  const ARCHIVE = '10.24381/cds.archive';
+
+  it('reads HasPart and IsPartOf from Event Data on a DataCite root in one request, filtered from the root side, on both surfaces', async () => {
+    const partEvents = eventList([
+      event(NHESS, 'is-part-of', ERA5),
+      event(ERA5, 'has-part', CHILD),
+      event(ERA5, 'is-part-of', PARENT),
+      event(ARCHIVE, 'has-part', ERA5),
+    ]);
+    const cases = [
+      {
+        relation_types: ['HasPart'] as const,
+        reverseTypes: ['IsPartOf'],
+        expectedEdges: [
+          {
+            from: NHESS,
+            to: ERA5,
+            relationType: 'IsPartOf',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+          {
+            from: ERA5,
+            to: CHILD,
+            relationType: 'HasPart',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+        ],
+        expectedKept: 2,
+      },
+      {
+        relation_types: ['IsPartOf'] as const,
+        reverseTypes: ['HasPart'],
+        expectedEdges: [
+          {
+            from: ERA5,
+            to: PARENT,
+            relationType: 'IsPartOf',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+          {
+            from: ARCHIVE,
+            to: ERA5,
+            relationType: 'HasPart',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+        ],
+        expectedKept: 2,
+      },
+      {
+        relation_types: ['HasPart', 'IsPartOf'] as const,
+        reverseTypes: ['IsPartOf', 'HasPart'],
+        expectedEdges: [
+          {
+            from: NHESS,
+            to: ERA5,
+            relationType: 'IsPartOf',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+          {
+            from: ERA5,
+            to: CHILD,
+            relationType: 'HasPart',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+          {
+            from: ERA5,
+            to: PARENT,
+            relationType: 'IsPartOf',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+          {
+            from: ARCHIVE,
+            to: ERA5,
+            relationType: 'HasPart',
+            sources: ['event_data'],
+            eventSources: ['crossref'],
+          },
+        ],
+        expectedKept: 4,
+      },
+    ];
+
+    for (const c of cases) {
+      const { http } = initServices([
+        { match: rootRead(ERA5), respond: json(doiList([record(ERA5, { partCount: 327 })])) },
+        { match: reverseRead([ERA5], c.reverseTypes), respond: json(emptyDoiList()) },
+        { match: eventsRead, respond: json(partEvents) },
+        {
+          match: idsRead,
+          respond: byIds([
+            linkingCopyRecord({ doi: NHESS, title: 'NHESS article', publicationYear: 2022 }),
+            record(CHILD),
+            record(PARENT),
+            record(ARCHIVE),
+          ]),
+        },
+      ]);
+      const result = await run({ doi: ERA5, relation_types: [...c.relation_types] });
+      expect(result.isError).toBeFalsy();
+      const out = output(result);
+      expect(out.edges).toEqual(c.expectedEdges);
+      expect(out.coverage.eventData).toEqual({
+        status: 'ok',
+        scope: 'both_sides',
+        total: 4,
+        fetched: 4,
+        kept: c.expectedKept,
+      });
+      const eventUrls = requestUrls(http).filter((url) => url.pathname === '/events');
+      expect(eventUrls).toHaveLength(1);
+      expect(eventUrls[0]?.searchParams.get('doi')).toBe(ERA5);
+      expect(eventUrls[0]?.searchParams.get('relation-type-id')).toBe('has-part,is-part-of');
+
+      const text = contentText(result);
+      for (const edge of c.expectedEdges) {
+        expect(text).toContain(
+          `- ${edge.from} —${edge.relationType}→ ${edge.to} [event_data, event source crossref]`,
+        );
+      }
+      expect(text).toContain(
+        `- **Event Data:** ok · scope both_sides · total 4 · fetched 4 · kept ${c.expectedKept}`,
+      );
+      teardownServices();
+    }
+  });
+
+  it('pages DataCite-root part events with event_offset across pages, cap stop, and past-end exhaustion', async () => {
+    const page1Events = Array.from({ length: 100 }, (_, i) =>
+      event(`10.5194/part-${String(i).padStart(3, '0')}`, 'is-part-of', ERA5),
+    );
+    const page2Events = [event(NHESS, 'is-part-of', ERA5), event(AMT, 'is-part-of', ERA5)];
+    const routes = [
+      { match: rootRead(ERA5), respond: json(doiList([record(ERA5)])) },
+      {
+        match: eventsRead,
+        respond: (request: Request) => {
+          const page = Number(new URL(request.url).searchParams.get('page[number]') ?? '1');
+          const data = page === 1 ? page1Events : page === 2 ? page2Events : [];
+          return json({
+            data,
+            meta: { total: 102, page, 'total-pages': 2 },
+            links: page === 1 ? { next: `${DATACITE}/events?page[number]=2` } : {},
+          });
+        },
+      },
+      { match: idsRead, respond: byIds([]) },
+    ];
+    const { http } = initServices(routes);
+
+    // Offset 0 with max_nodes 2 stops before the second distinct part endpoint.
+    const first = await run({
+      doi: ERA5,
+      relation_types: ['HasPart', 'IsPartOf'],
+      event_offset: 0,
+      max_nodes: 2,
+    });
+    const out1 = output(first);
+    expect(out1.edges).toEqual([
+      {
+        from: '10.5194/part-000',
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    expect(out1.coverage.ownMetadata).toEqual({ status: 'skipped', edgeCount: 0 });
+    expect(out1.coverage.reverseMetadata).toEqual({ status: 'skipped', total: 0, fetched: 0 });
+    expect(out1.coverage.eventData).toMatchObject({
+      status: 'ok',
+      scope: 'both_sides',
+      offset: 0,
+      nextEventOffset: 1,
+      progress: 'more',
+      total: 102,
+      fetched: 100,
+      kept: 1,
+      page: 1,
+      totalPages: 2,
+      hasNextPage: true,
+    });
+    expect(contentText(first)).toContain(
+      `- 10.5194/part-000 —IsPartOf→ ${ERA5} [event_data, event source crossref]`,
+    );
+    expect(contentText(first)).toContain('"event_offset":1');
+
+    // Page 2 (offset 100) reads the final two part events and exhausts.
+    const second = await run({
+      doi: ERA5,
+      relation_types: ['HasPart', 'IsPartOf'],
+      event_offset: 100,
+      max_nodes: 10,
+    });
+    const out2 = output(second);
+    expect(out2.edges).toEqual([
+      {
+        from: NHESS,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+      {
+        from: AMT,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    expect(out2.coverage.eventData).toMatchObject({
+      status: 'ok',
+      scope: 'both_sides',
+      offset: 100,
+      progress: 'exhausted',
+      total: 102,
+      fetched: 2,
+      kept: 2,
+      page: 2,
+      totalPages: 2,
+      hasNextPage: false,
+    });
+    expect(out2.coverage.eventData.nextEventOffset).toBeUndefined();
+    expect(contentText(second)).toContain(
+      `- ${NHESS} —IsPartOf→ ${ERA5} [event_data, event source crossref]`,
+    );
+
+    // Past-end offset exhausts cleanly with zero edges.
+    const past = await run({
+      doi: ERA5,
+      relation_types: ['HasPart', 'IsPartOf'],
+      event_offset: 200,
+    });
+    expect(output(past).edges).toEqual([]);
+    expect(output(past).coverage.eventData).toMatchObject({
+      status: 'ok',
+      offset: 200,
+      progress: 'exhausted',
+      kept: 0,
+      fetched: 0,
+    });
+    expect(output(past).coverage.eventData.nextEventOffset).toBeUndefined();
+    const eventUrls = requestUrls(http).filter((url) => url.pathname === '/events');
+    expect(
+      eventUrls.every((u) => u.searchParams.get('relation-type-id') === 'has-part,is-part-of'),
+    ).toBe(true);
+  });
+
+  it('reads outgoing part relations on a non-DataCite root, filtering to confirmed DataCite objects in default and event_offset modes', async () => {
+    const crossrefObj = '10.1016/j.non-datacite.2022';
+    const unknownObj = '10.9999/unknown.2022';
+    const { http } = initServices([
+      { match: rootRead(NHESS), respond: json(emptyDoiList()) },
+      { match: reverseRead([NHESS], ['HasPart']), respond: json(emptyDoiList()) },
+      {
+        match: dataCite('/events', param('subj-id', `https://doi.org/${NHESS}`)),
+        respond: json(
+          eventList([
+            event(NHESS, 'is-part-of', ERA5),
+            event(NHESS, 'is-part-of', crossrefObj),
+            event(NHESS, 'is-part-of', unknownObj),
+            event(ERA5, 'has-part', NHESS),
+          ]),
+        ),
+      },
+      {
+        match: idsRead,
+        respond: byIds([
+          record(
+            ERA5,
+            { titles: [{ title: 'ERA5 hourly data' }], publicationYear: 2018 },
+            'cern.ecmwf',
+          ),
+          linkingCopyRecord({ doi: crossrefObj, title: 'Crossref copy', publicationYear: 2022 }),
+          linkingCopyRecord({ doi: NHESS, title: 'NHESS article', publicationYear: 2022 }),
+        ]),
+      },
+    ]);
+
+    const result = await run({ doi: NHESS, relation_types: ['IsPartOf'] });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.edges).toEqual([
+      {
+        from: NHESS,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    expect(out.nodes.map((n) => ({ id: n.id, isDataCiteDoi: n.isDataCiteDoi }))).toEqual([
+      { id: NHESS, isDataCiteDoi: false },
+      { id: ERA5, isDataCiteDoi: true },
+    ]);
+    expect(out.coverage.eventData).toEqual({
+      status: 'ok',
+      scope: 'outgoing_to_datacite',
+      total: 4,
+      fetched: 4,
+      kept: 1,
+    });
+    const events = requestUrls(http).find((url) => url.pathname === '/events');
+    expect(events?.searchParams.get('subj-id')).toBe(`https://doi.org/${NHESS}`);
+    expect(events?.searchParams.get('doi')).toBeNull();
+    expect(events?.searchParams.get('relation-type-id')).toBe('is-part-of');
+
+    const text = contentText(result);
+    expect(text).toContain(`- ${NHESS} —IsPartOf→ ${ERA5} [event_data, event source crossref]`);
+    expect(text).toContain('outgoing links to confirmed DataCite works');
+    expect(text).not.toContain('reference list cites');
+    expect(text).not.toContain(crossrefObj);
+    expect(text).not.toContain(unknownObj);
+
+    // Outgoing HasPart on a non-DataCite root asks only for has-part (never is-part-of).
+    teardownServices();
+    const { http: hasPartHttp } = initServices([
+      { match: rootRead(NHESS), respond: json(emptyDoiList()) },
+      { match: reverseRead([NHESS], ['IsPartOf']), respond: json(emptyDoiList()) },
+      {
+        match: dataCite('/events', param('subj-id', `https://doi.org/${NHESS}`)),
+        respond: json(eventList()),
+      },
+      { match: idsRead, respond: byIds([]) },
+    ]);
+    await run({ doi: NHESS, relation_types: ['HasPart'] });
+    const hasPartEvents = requestUrls(hasPartHttp).find((url) => url.pathname === '/events');
+    expect(hasPartEvents?.searchParams.get('relation-type-id')).toBe('has-part');
+
+    // Event-Data-only mode on a non-DataCite root retries a blocked part object, then exhausts.
+    teardownServices();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let answer = false;
+    initServices([
+      { match: rootRead(NHESS), respond: json(emptyDoiList()) },
+      {
+        match: dataCite('/events', param('subj-id', `https://doi.org/${NHESS}`)),
+        respond: json(eventList([event(NHESS, 'is-part-of', ERA5)])),
+      },
+      {
+        match: idsRead,
+        respond: (request) =>
+          !answer && new URL(request.url).searchParams.get('ids')?.includes(ERA5)
+            ? hang(request)
+            : byIds([record(ERA5)])(request),
+      },
+    ]);
+    const pending = run({ doi: NHESS, relation_types: ['IsPartOf'], event_offset: 0 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const blocked = await pending;
+    expect(output(blocked).edges).toEqual([]);
+    expect(output(blocked).coverage.eventData).toMatchObject({
+      status: 'ok',
+      scope: 'outgoing_to_datacite',
+      progress: 'blocked',
+      nextEventOffset: 0,
+      kept: 0,
+    });
+    expect(contentText(blocked)).toContain('outgoing Event Data links to confirmed DataCite works');
+
+    answer = true;
+    const retried = await run({ doi: NHESS, relation_types: ['IsPartOf'], event_offset: 0 });
+    expect(output(retried).edges).toEqual([
+      {
+        from: NHESS,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    expect(output(retried).coverage.eventData).toMatchObject({
+      status: 'ok',
+      scope: 'outgoing_to_datacite',
+      progress: 'exhausted',
+      kept: 1,
+    });
+    expect(contentText(retried)).toContain(
+      `- ${NHESS} —IsPartOf→ ${ERA5} [event_data, event source crossref]`,
+    );
+  });
+
+  it('combines citation and part types in one comma-separated Event Data request on DataCite and non-DataCite roots', async () => {
+    const citing = '10.1000/citing-paper';
+    const { http } = initServices([
+      {
+        match: rootRead(ERA5),
+        respond: json(
+          doiList([
+            record(ERA5, {
+              relatedIdentifiers: [
+                { relationType: 'HasPart', relatedIdentifier: CHILD, relatedIdentifierType: 'DOI' },
+              ],
+            }),
+          ]),
+        ),
+      },
+      { match: reverseRead([ERA5], ['Cites', 'IsPartOf']), respond: json(emptyDoiList()) },
+      {
+        match: eventsRead,
+        respond: json(
+          eventList([
+            event(citing, 'cites', ERA5),
+            event(NHESS, 'is-part-of', ERA5),
+            event(ERA5, 'has-part', CHILD),
+          ]),
+        ),
+      },
+      { match: idsRead, respond: byIds([record(CHILD)]) },
+    ]);
+
+    const result = await run({ doi: ERA5, relation_types: ['IsCitedBy', 'HasPart'] });
+    const out = output(result);
+    expect(out.edges).toEqual([
+      {
+        from: ERA5,
+        to: CHILD,
+        relationType: 'HasPart',
+        sources: ['metadata', 'event_data'],
+        eventSources: ['crossref'],
+      },
+      {
+        from: citing,
+        to: ERA5,
+        relationType: 'Cites',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+      {
+        from: NHESS,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    const eventUrls = requestUrls(http).filter((url) => url.pathname === '/events');
+    expect(eventUrls).toHaveLength(1);
+    expect(eventUrls[0]?.searchParams.get('relation-type-id')).toBe(
+      'cites,is-cited-by,has-part,is-part-of',
+    );
+    const text = contentText(result);
+    expect(text).toContain(
+      `- ${ERA5} —HasPart→ ${CHILD} [metadata, event_data, event source crossref]`,
+    );
+    expect(text).toContain(`- ${citing} —Cites→ ${ERA5} [event_data, event source crossref]`);
+    expect(text).toContain(`- ${NHESS} —IsPartOf→ ${ERA5} [event_data, event source crossref]`);
+
+    // Non-DataCite root mixed call sends outgoing citation + part types in one request.
+    teardownServices();
+    const { http: nonDcHttp } = initServices([
+      { match: rootRead(NHESS), respond: json(emptyDoiList()) },
+      {
+        match: reverseRead([NHESS], ['IsReferencedBy', 'HasPart']),
+        respond: json(emptyDoiList()),
+      },
+      {
+        match: dataCite('/events', param('subj-id', `https://doi.org/${NHESS}`)),
+        respond: json(
+          eventList([event(NHESS, 'references', ROOT), event(NHESS, 'is-part-of', ERA5)]),
+        ),
+      },
+      { match: idsRead, respond: byIds([record(ROOT), record(ERA5)]) },
+    ]);
+    const nonDcResult = await run({ doi: NHESS, relation_types: ['References', 'IsPartOf'] });
+    const nonDcOut = output(nonDcResult);
+    expect(nonDcOut.edges).toEqual([
+      {
+        from: NHESS,
+        to: ROOT,
+        relationType: 'References',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+      {
+        from: NHESS,
+        to: ERA5,
+        relationType: 'IsPartOf',
+        sources: ['event_data'],
+        eventSources: ['crossref'],
+      },
+    ]);
+    const nonDcEventUrls = requestUrls(nonDcHttp).filter((url) => url.pathname === '/events');
+    expect(nonDcEventUrls).toHaveLength(1);
+    expect(nonDcEventUrls[0]?.searchParams.get('relation-type-id')).toBe('references,is-part-of');
+  });
+
+  it('handles empty part Event Data results and skips non-Event-Data relation_types with updated skip copy', async () => {
+    initServices([
+      { match: rootRead(ERA5), respond: json(doiList([record(ERA5)])) },
+      { match: reverseRead([ERA5], ['IsPartOf']), respond: json(emptyDoiList()) },
+      { match: eventsRead, respond: json(eventList()) },
+    ]);
+    const empty = await run({ doi: ERA5, relation_types: ['HasPart'] });
+    const emptyOut = output(empty);
+    expect(emptyOut.edges).toEqual([]);
+    expect(emptyOut.coverage.eventData).toEqual({
+      status: 'ok',
+      scope: 'both_sides',
+      total: 0,
+      fetched: 0,
+      kept: 0,
+    });
+    expect(emptyOut.notice).toContain(
+      'No relations of the requested relation_types were found in DataCite metadata or Event Data.',
+    );
+    expect(contentText(empty)).toContain(
+      '- **Event Data:** ok · scope both_sides · total 0 · fetched 0 · kept 0',
+    );
+
+    // Non-Event-Data types still skip Event Data in both default and event_offset modes.
+    const skipDetail =
+      'relation_types admits no citation or part relation type read from Event Data.';
+    for (const relation_types of [['HasVersion'], ['IsPublishedIn']] as const) {
+      teardownServices();
+      const reverseTypes = relation_types[0] === 'HasVersion' ? ['IsVersionOf'] : ['IsPublishedIn'];
+      const { http } = initServices([
+        { match: rootRead(ERA5), respond: json(doiList([record(ERA5)])) },
+        { match: reverseRead([ERA5], reverseTypes), respond: json(emptyDoiList()) },
+      ]);
+      const def = await run({ doi: ERA5, relation_types: [...relation_types] });
+      expect(output(def).coverage.eventData).toEqual({ status: 'skipped', detail: skipDetail });
+      expect(contentText(def)).toContain(`- **Event Data:** skipped · ${skipDetail}`);
+
+      const offsetRes = await run({
+        doi: ERA5,
+        relation_types: [...relation_types],
+        event_offset: 0,
+      });
+      expect(output(offsetRes).coverage.eventData).toEqual({
+        status: 'skipped',
+        offset: 0,
+        detail: skipDetail,
+      });
+      expect(output(offsetRes).coverage.eventData.nextEventOffset).toBeUndefined();
+      expect(output(offsetRes).coverage.eventData.progress).toBeUndefined();
+      expect(contentText(offsetRes)).toContain(
+        `- **Event Data:** skipped · offset 0 · ${skipDetail}`,
+      );
+      expect(requestUrls(http).some((url) => url.pathname === '/events')).toBe(false);
+    }
   });
 });
 
@@ -3126,7 +4031,7 @@ describe("DataCite's request URL limit", () => {
     );
   const reverseLookups = (http: FetchMockHarness) => requestUrls(http).filter(isReverseLookup);
   const recovery =
-    "Recovery: A DOI cannot be shortened: drop or narrow relation_types when the error names them, read the DOI's own relations with datacite_get_work, or trace only its Event Data citations with event_offset 0.";
+    "Recovery: A DOI cannot be shortened: drop or narrow relation_types when the error names them, read the DOI's own relations with datacite_get_work, or trace only its Event Data links with event_offset 0.";
 
   describe('the root lookup', () => {
     it('rejects a root whose reverse lookup would pass 8,201 bytes as request_too_long before any request', async () => {
@@ -3139,10 +4044,10 @@ describe("DataCite's request URL limit", () => {
       const result = await run({ doi });
       const error = expectToolError(result, 'request_too_long', JsonRpcErrorCode.ValidationError);
       const message =
-        'This trace would send DataCite an 8,257-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (7,600 bytes).';
+        'This trace would send DataCite an 8,267-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (7,600 bytes).';
       expect(error.message).toBe(message);
       expect(error.data).toMatchObject({
-        urlBytes: 8257,
+        urlBytes: 8267,
         maxUrlBytes: 8201,
         inputs: [{ input: 'doi', bytes: 7600 }],
       });
@@ -3164,10 +4069,10 @@ describe("DataCite's request URL limit", () => {
       const rejected = await run({ doi, relation_types: [...RELATION_TYPE_IDS] });
       const error = expectToolError(rejected, 'request_too_long', JsonRpcErrorCode.ValidationError);
       const message =
-        'This trace would send DataCite an 8,933-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (7,000 bytes), `relation_types` (1,276 bytes).';
+        'This trace would send DataCite an 8,943-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (7,000 bytes), `relation_types` (1,276 bytes).';
       expect(error.message).toBe(message);
       expect(error.data).toMatchObject({
-        urlBytes: 8933,
+        urlBytes: 8943,
         inputs: [
           { input: 'doi', bytes: 7000 },
           { input: 'relation_types', bytes: 1276 },
@@ -3178,10 +4083,10 @@ describe("DataCite's request URL limit", () => {
 
       const ran = await run({ doi });
       expect(ran.isError).toBeFalsy();
-      expect(reverseLookups(http).map((url) => url.href.length)).toEqual([7656]);
+      expect(reverseLookups(http).map((url) => url.href.length)).toEqual([7666]);
     });
 
-    it('sends the reverse lookup of a 500-character DOI with every relation type (6,952 bytes)', async () => {
+    it('sends the reverse lookup of a 500-character DOI with every relation type (6,962 bytes)', async () => {
       const doi = `10.1234/${'a'.repeat(492)}`;
       const { http } = initServices([
         refuseLongUrls,
@@ -3196,14 +4101,14 @@ describe("DataCite's request URL limit", () => {
         total: 0,
         fetched: 0,
       });
-      expect(reverseLookups(http).map((url) => url.href.length)).toEqual([6952]);
+      expect(reverseLookups(http).map((url) => url.href.length)).toEqual([6962]);
     });
 
     it('sends a lookup whose 100-record page is 8,201 bytes, and rejects the next longer one unsent', async () => {
       // relation_types IsCitedBy reads records asserting Cites: 8,200 bytes at 10 records, 8,201 at 100.
-      const fits = `10.1234/${cyrillic(122)}aaa`;
+      const fits = `10.1234/${cyrillic(122)}aa`;
       // IsCitedBy and IsPartOf: 8,202 bytes at 10 records, 8,203 at 100.
-      const over = `10.1234/${cyrillic(122)}a`;
+      const over = `10.1234/${cyrillic(122)}`;
       const { http } = initServices([
         refuseLongUrls,
         { match: rootRead(fits), respond: json(emptyDoiList()) },
@@ -3242,7 +4147,7 @@ describe("DataCite's request URL limit", () => {
       const result = await run({ doi });
       const error = expectToolError(result, 'request_too_long', JsonRpcErrorCode.ValidationError);
       expect(error.message).toBe(
-        'This trace would send DataCite a 9,157-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (8,500 bytes).',
+        'This trace would send DataCite a 9,167-byte request URL; DataCite refuses URLs over 8,201 bytes. It carries `doi` (8,500 bytes).',
       );
       expect(http.calls).toHaveLength(0);
     });
@@ -3333,7 +4238,7 @@ describe("DataCite's request URL limit", () => {
         '10',
         '100',
       ]);
-      expect(frontierLookups.map((url) => url.href.length)).toEqual([7826, 7827]);
+      expect(frontierLookups.map((url) => url.href.length)).toEqual([7836, 7837]);
       const query = frontierLookups[0]?.searchParams.get('query') ?? '';
       expect(query).toBe(reverseQuery(first9));
       expect(requestUrls(http).every((url) => url.href.length <= 8201)).toBe(true);
@@ -3356,13 +4261,13 @@ describe("DataCite's request URL limit", () => {
       const frontierLookup = reverseLookups(http).find(
         (url) => !(url.searchParams.get('query') ?? '').includes(`"${HUB}"`),
       );
-      expect(frontierLookup?.href.length).toBe(7442);
+      expect(frontierLookup?.href.length).toBe(7452);
       expect(requestUrls(http).every((url) => url.href.length <= 8201)).toBe(true);
     });
 
     it('expands a neighbour whose frontier lookup takes an 8,201-byte 100-record page, and not one a letter longer', async () => {
       // relation_types IsCitedBy reads records asserting Cites: 8,200 bytes at 10 records, 8,201 at 100.
-      const fits = citingHub(`10.1234/${cyrillic(122)}aaa`);
+      const fits = citingHub(`10.1234/${cyrillic(122)}aa`);
       const { http } = initServices([
         ...hubRoutes([fits]),
         // 11 match the frontier, so its lookup reads the 100-record page too.
@@ -3382,7 +4287,7 @@ describe("DataCite's request URL limit", () => {
       expect(frontierLookups.map((url) => url.href.length)).toEqual([8200, 8201]);
 
       // One letter longer: 8,211 bytes at 100 records, so the second hop expands nothing.
-      const over = citingHub(`10.1234/${cyrillic(122)}aaaa`);
+      const over = citingHub(`10.1234/${cyrillic(122)}aaa`);
       const second = initServices(hubRoutes([over]));
       const skipped = await run({ doi: HUB, depth: 2, relation_types: ['IsCitedBy'] });
       expect(skipped.isError).toBeFalsy();

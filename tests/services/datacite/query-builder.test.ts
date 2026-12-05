@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { searchWorksTool } from '@/mcp-server/tools/definitions/search-works.tool.js';
 import {
   affiliationNameClause,
+  affiliationRorClause,
   anyPhrase,
   bboxClause,
   composeQuery,
@@ -24,6 +25,7 @@ import {
   PLACE_SUBSTRING_MAX_CHARS,
   phrase,
   placeClause,
+  providerIdsClause,
   reverseRelationQuery,
   singleLine,
   stableHash,
@@ -111,10 +113,23 @@ describe('phrases and clauses', () => {
     );
   });
 
+  it('matches both stored forms of a ROR ID on creators and contributors', () => {
+    expect(affiliationRorClause('00ysfqy60')).toBe(
+      '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))',
+    );
+  });
+
   it('matches an affiliation name on creators and contributors', () => {
     expect(affiliationNameClause('ETH "Zürich"')).toBe(
       '(creators.affiliation.name:"ETH \\"Zürich\\"" OR contributors.affiliation.name:"ETH \\"Zürich\\"")',
     );
+  });
+
+  it('matches one or more provider IDs as quoted tokens', () => {
+    expect(providerIdsClause(['dryad'])).toBe('provider_id:"dryad"');
+    expect(providerIdsClause(['tib-1'])).toBe('provider_id:"tib-1"');
+    expect(providerIdsClause(['dryad', 'cern'])).toBe('provider_id:("dryad" OR "cern")');
+    expect(providerIdsClause(['a"b\\c'])).toBe('provider_id:"a\\"b\\\\c"');
   });
 
   it('leaves an absent year bound open', () => {
@@ -161,6 +176,57 @@ describe('placeClause', () => {
         '*Gulf\\ of\\ mexico*',
       ],
     },
+    {
+      place: 'gulf of mexico',
+      terms: [
+        '*gulf\\ of\\ mexico*',
+        '*GULF\\ OF\\ MEXICO*',
+        '*Gulf\\ Of\\ Mexico*',
+        '*Gulf\\ of\\ Mexico*',
+        '*Gulf\\ of\\ mexico*',
+      ],
+    },
+    {
+      place: 'gulf OF mexico',
+      terms: [
+        '*gulf\\ OF\\ mexico*',
+        '*gulf\\ of\\ mexico*',
+        '*GULF\\ OF\\ MEXICO*',
+        '*Gulf\\ Of\\ Mexico*',
+        '*Gulf\\ of\\ Mexico*',
+        '*Gulf\\ of\\ mexico*',
+      ],
+    },
+    {
+      place: 'isle of man',
+      terms: [
+        '*isle\\ of\\ man*',
+        '*ISLE\\ OF\\ MAN*',
+        '*Isle\\ Of\\ Man*',
+        '*Isle\\ of\\ Man*',
+        '*Isle\\ of\\ man*',
+      ],
+    },
+    {
+      place: 'the isle of man',
+      terms: [
+        '*the\\ isle\\ of\\ man*',
+        '*THE\\ ISLE\\ OF\\ MAN*',
+        '*The\\ Isle\\ Of\\ Man*',
+        '*The\\ Isle\\ of\\ Man*',
+        '*The\\ isle\\ of\\ man*',
+      ],
+    },
+    {
+      place: 'rio de janeiro',
+      terms: [
+        '*rio\\ de\\ janeiro*',
+        '*RIO\\ DE\\ JANEIRO*',
+        '*Rio\\ De\\ Janeiro*',
+        '*Rio\\ de\\ Janeiro*',
+        '*Rio\\ de\\ janeiro*',
+      ],
+    },
     { place: 'a', terms: ['*a*', '*A*'] },
     { place: '123', terms: ['*123*'] },
   ])('ORs the distinct case forms of $place, as typed first', ({ place, terms }) => {
@@ -168,6 +234,23 @@ describe('placeClause', () => {
       clause: `${field}(${terms.join(' OR ')})`,
       match: 'substring',
     });
+  });
+
+  it.each([
+    { place: 'trinidad and tobago', expected: '*Trinidad\\ and\\ Tobago*' },
+    { place: 'bahía de la paz', expected: '*Bahía\\ de\\ la\\ Paz*' },
+    { place: 'la paz', expected: '*La\\ Paz*' },
+    { place: 'tierra del fuego', expected: '*Tierra\\ del\\ Fuego*' },
+    { place: 'são paulo da serra', expected: '*São\\ Paulo\\ da\\ Serra*' },
+    { place: 'alex von humboldt', expected: '*Alex\\ von\\ Humboldt*' },
+    { place: 'von neumann bay', expected: '*Von\\ Neumann\\ Bay*' },
+    { place: 'lake van gogh', expected: '*Lake\\ van\\ Gogh*' },
+    { place: 'the hague', expected: '*The\\ Hague*' },
+    { place: 'sea of the hebrides', expected: '*Sea\\ of\\ the\\ Hebrides*' },
+    { place: '3rd of may', expected: '*3rd\\ of\\ May*' },
+    { place: '(the isle of man)', expected: '*\\(The\\ Isle\\ of\\ Man\\)*' },
+  ])('adds the title-case connector form $expected for $place', ({ place, expected }) => {
+    expect(placeClause(place).clause).toContain(expected);
   });
 
   it('keeps uppercase AND, OR, and NOT as typed, inside the term', () => {

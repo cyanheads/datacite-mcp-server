@@ -81,9 +81,39 @@ const WILDCARD_ESCAPE_RE = new RegExp(`${RESERVED_RE.source}|\\s`, 'g');
 /** A letter that starts a word: not after a letter, mark, digit, or apostrophe. */
 const WORD_START_RE = /(?<![\p{L}\p{M}\p{N}'’])\p{L}/u;
 const EVERY_WORD_START_RE = new RegExp(WORD_START_RE, 'gu');
+/** Whole words left lowercase in non-initial position by the title-case place form. */
+const PLACE_LOWERCASE_PARTICLES = new Set([
+  'of',
+  'the',
+  'and',
+  'de',
+  'la',
+  'del',
+  'da',
+  'von',
+  'van',
+]);
+/** A word token (letter or digit start, continuing across letters, marks, digits, and apostrophes). */
+const PLACE_WORD_RE = /(?<![\p{L}\p{M}\p{N}'’])[\p{L}\p{N}][\p{L}\p{M}\p{N}'’]*/gu;
+const LEADING_LETTER_RE = /^\p{L}/u;
 const capitalize = (letter: string) => letter.toUpperCase();
 
-/** The case forms a place is tried in: as typed, lower, upper, every word capitalized, first word capitalized. */
+/** Title-cases every word start except non-initial whole words in {@link PLACE_LOWERCASE_PARTICLES}. */
+function titleCasePlace(lower: string): string {
+  let first = true;
+  return lower.replace(PLACE_WORD_RE, (word) => {
+    const isInitial = first;
+    first = false;
+    if (!isInitial && PLACE_LOWERCASE_PARTICLES.has(word)) return word;
+    return word.replace(LEADING_LETTER_RE, capitalize);
+  });
+}
+
+/**
+ * The six case forms a place is tried in: as typed, lower, upper, every word
+ * capitalized, every word capitalized except non-initial connectors, and first
+ * word capitalized.
+ */
 function placeCaseForms(place: string): string[] {
   const lower = place.toLowerCase();
   return [
@@ -92,6 +122,7 @@ function placeCaseForms(place: string): string[] {
       lower,
       place.toUpperCase(),
       lower.replace(EVERY_WORD_START_RE, capitalize),
+      titleCasePlace(lower),
       lower.replace(WORD_START_RE, capitalize),
     ]),
   ];
@@ -136,9 +167,23 @@ export const orcidClause = (orcid: string): string =>
 export const funderIdClause = (funderId: string): string =>
   anyPhrase('fundingReferences.funderIdentifier', [funderId, `https://doi.org/${funderId}`]);
 
+/** Both stored forms of a ROR ID, bare and as a ror.org URL, on creators and contributors. */
+export const affiliationRorClause = (ror: string): string => {
+  const forms = [ror, `https://ror.org/${ror}`];
+  return `(${anyPhrase('creators.affiliation.affiliationIdentifier', forms)} OR ${anyPhrase('contributors.affiliation.affiliationIdentifier', forms)})`;
+};
+
 /** An affiliation name matched on creators and contributors. */
 export const affiliationNameClause = (name: string): string =>
   `(creators.affiliation.name:${phrase(name)} OR contributors.affiliation.name:${phrase(name)})`;
+
+/** One or more provider IDs, quoted so hyphens stay inside the token. */
+export function providerIdsClause(providerIds: readonly string[]): string {
+  const [only] = providerIds;
+  return providerIds.length === 1 && only !== undefined
+    ? `provider_id:${phrase(only)}`
+    : anyPhrase('provider_id', providerIds);
+}
 
 /** `publicationYear:[from TO to]`, `*` for an open bound. */
 export const yearRangeClause = (from?: number, to?: number): string =>

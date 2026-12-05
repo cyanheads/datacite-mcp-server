@@ -142,4 +142,32 @@ describe('rights URIs, _exists_, and the related-item paths the server queries',
   it('knows every field path of the reverse-relation query the server builds', () => {
     expect(unknownFieldPrefix(reverseRelationQuery(['10.5555/x'], ['IsCitedBy']))).toBeUndefined();
   });
+
+  it('lists identifiers.identifier as a verified field with a legacy IGSN handle example', () => {
+    const field = VERIFIED_QUERY_FIELDS.find((entry) => entry.value === 'identifiers.identifier');
+    expect(field).toBeDefined();
+    expect(field?.description).toContain('10273/IEUHM0001');
+    expect(unknownFieldPrefix('identifiers.identifier:"10273/IEUHM0001"')).toBeUndefined();
+  });
+
+  it('recognizes contributors.affiliation.affiliationIdentifier and provider_id as known fields', () => {
+    expect(KNOWN_QUERY_FIELDS.has('contributors.affiliation.affiliationIdentifier')).toBe(true);
+    expect(KNOWN_QUERY_FIELDS.has('provider_id')).toBe(true);
+    expect(
+      unknownFieldPrefix('contributors.affiliation.affiliationIdentifier:"00ysfqy60"'),
+    ).toBeUndefined();
+    expect(unknownFieldPrefix('provider_id:"dryad"')).toBeUndefined();
+  });
+
+  it('carries the flat-index caveat on relatedIdentifiers fields', () => {
+    for (const path of [
+      'relatedIdentifiers.relatedIdentifier',
+      'relatedIdentifiers.relationType',
+    ]) {
+      const description = VERIFIED_QUERY_FIELDS.find((entry) => entry.value === path)?.description;
+      expect(description, path).toContain('relatedIdentifiers');
+      expect(description, path).toContain('relatedItems');
+      expect(description, path).toMatch(/flat/i);
+    }
+  });
 });

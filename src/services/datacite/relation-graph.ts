@@ -1,10 +1,11 @@
 /**
  * @fileoverview Relation-graph builder for `datacite_trace_relations`. Collects
  * edges exactly as asserted — the root's own `relatedIdentifiers` and `relatedItems`, other DataCite
- * records that point at it (verified pair by pair), and Event Data citation
- * links — merges identical edges across sources, fills the node budget and the
- * edge cap in a fixed order, hydrates DOI nodes in batches within a time budget,
- * and optionally expands a second hop through own and reverse metadata.
+ * records that point at it (verified pair by pair), and Event Data links
+ * (citations by default, plus part relations when requested) — merges identical
+ * edges across sources, fills the node budget and the edge cap in a fixed order,
+ * hydrates DOI nodes in batches within a time budget, and optionally expands a
+ * second hop through own and reverse metadata.
  * @module services/datacite/relation-graph
  */
 
@@ -18,6 +19,7 @@ import {
 import {
   CITATION_RELATION_TYPES,
   inverseRelationType,
+  PART_RELATION_TYPES,
   type RelationTypeId,
   relationTypeKebab,
   resolveRelationType,
@@ -50,6 +52,7 @@ export interface GraphNode {
   repositoryId?: string;
   resourceTypeGeneral?: string;
   title?: string;
+  version?: string;
   versionCount?: number;
 }
 
@@ -76,7 +79,12 @@ export interface EventCoverage {
   totalPages?: number;
 }
 
-/** One reverse query's reach: records matching upstream, and records read. */
+/**
+ * One reverse query's reach: records matching upstream, and records read. Under
+ * `relationTypes`, `total` is an upper bound because DataCite indexes
+ * `relatedIdentifiers` and `relatedItems` flat, so the DOI and relation-type
+ * clauses can match different entries on one record before client-side verification.
+ */
 export interface ReverseRead {
   fetched: number;
   total: number;
@@ -155,7 +163,9 @@ export interface TraceResult {
   largeReverse: { root?: number; secondHop?: number };
   /**
    * The query the root's reverse read sent, relation types included: the search that
-   * lists every record it matched. Absent in Event-Data-only mode, which sends none.
+   * lists every record it matched (under `relationTypes`, a superset that can include
+   * non-paired matches because DataCite indexes `relatedIdentifiers` and `relatedItems`
+   * flat). Absent in Event-Data-only mode, which sends none.
    */
   reverseQuery?: string;
   /**
@@ -297,12 +307,14 @@ function hydratedFields(record: RawDoiResource): Omit<GraphNode, 'id' | 'idType'
   const title = firstTitle(a);
   const year = publicationYear(a);
   const type = text(a.types?.resourceTypeGeneral);
+  const version = text(a.version);
   return {
     hydrated: true,
     isDataCiteDoi: repositoryId !== undefined,
     ...(title !== undefined && { title }),
     ...(type !== undefined && { resourceTypeGeneral: type }),
     ...(year !== undefined && { publicationYear: year }),
+    ...(version !== undefined && { version }),
     ...(repositoryId !== undefined && { repositoryId }),
     ...(typeof a.citationCount === 'number' && { citationCount: a.citationCount }),
     ...(typeof a.versionCount === 'number' && { versionCount: a.versionCount }),
@@ -366,8 +378,13 @@ export async function traceRelations(
   /**
    * Calls 2 ∥ 3: records asserting a relation to the root, and Event Data — which is
    * read on either side of a DataCite root, and on the outgoing side of any other root.
+   * Omitted `relationTypes` reads citation types only; explicit `relationTypes` also
+   * admits part types (`HasPart`, `IsPartOf`).
    */
-  const eventTypes = CITATION_RELATION_TYPES.filter(
+  const eventPool = filter
+    ? [...CITATION_RELATION_TYPES, ...PART_RELATION_TYPES]
+    : CITATION_RELATION_TYPES;
+  const eventTypes = eventPool.filter(
     (type) => allowedOut(type) || (rootRecord !== undefined && allowedIn(type)),
   );
   const reverseQuery = eventOnly ? undefined : rootReverseQuery(root, relationTypes);
@@ -713,10 +730,11 @@ const eventTarget = (id: string): Target => {
 };
 
 /**
- * Reads the root's Event Data citation links. A DataCite root reads events on
- * either side; any other root reads its own outgoing events. Only a transient
- * failure degrades to `unavailable` — a cancelled request, and any other
- * failure of a request composed from validated input, still throw.
+ * Reads the root's Event Data links (citations by default, plus requested part
+ * types). A DataCite root reads events on either side; any other root reads its
+ * own outgoing events. Only a transient failure degrades to `unavailable` — a
+ * cancelled request, and any other failure of a request composed from validated
+ * input, still throw.
  */
 async function readEvents(
   service: DataCiteService,
@@ -747,8 +765,7 @@ async function readEvents(
       coverage: {
         ...position,
         status: 'skipped',
-        detail:
-          'relation_types admits no citation relation type, the only kind Event Data carries.',
+        detail: 'relation_types admits no citation or part relation type read from Event Data.',
       },
       links: [],
     };

@@ -8,6 +8,7 @@ import {
   CITATION_FORMAT_IDS,
   CITATION_FORMAT_LABELS,
   CITATION_FORMATS,
+  CITATION_STYLE_ALIASES,
   CSL_LOCALES,
   CSL_PRIMARY_DIALECTS,
   FALLBACK_CITATION_STYLES,
@@ -103,6 +104,12 @@ const SORT_DESCRIPTIONS: Record<SortOrder, string> = {
   most_downloaded: 'Highest download count first.',
 };
 
+const STYLE_ALIAS_LABELS: Readonly<Record<string, string>> = {
+  'modern language association': 'Modern Language Association',
+};
+
+const ALIASES_BY_STYLE = Map.groupBy(CITATION_STYLE_ALIASES, ({ style }) => style);
+
 /** The content for one reference topic. */
 export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
   switch (topic) {
@@ -129,7 +136,7 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
           "The relation_types input of datacite_trace_relations reads each type from the traced DOI's side: HasPart keeps the DOI's own HasPart assertions and the records asserting IsPartOf it. IsPublishedIn and Other have no inverse and match on either side.",
           "The relation_types input of datacite_get_work pages the record's own relatedIdentifiers asserting those types, in deposit order; a type deposited in another spelling, such as isCitedBy, matches none of these values.",
           'Citation counts count IsCitedBy, IsReferencedBy, and IsSupplementTo on the cited DOI, or Cites, References, and IsSupplementedBy on the citing one.',
-          'Event Data carries only the citations group (Cites, IsCitedBy, References, IsReferencedBy, IsSupplementTo, IsSupplementedBy).',
+          'From Event Data, datacite_trace_relations reads the citations group (Cites, IsCitedBy, References, IsReferencedBy, IsSupplementTo, IsSupplementedBy) by default, and also reads the parts group (HasPart, IsPartOf) when explicitly requested in relation_types.',
           'relatedIdentifiers.relationType in query syntax is case-sensitive; the relation_types inputs of datacite_trace_relations and datacite_get_work are not.',
         ],
       };
@@ -262,11 +269,22 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
       return {
         title: 'Citation styles (CSL)',
         entries: [
-          ...VERIFIED_CITATION_STYLES.map((value) => ({
-            value,
-            group: 'verified',
-            ...(value === 'apa' && { description: 'The default.' }),
-          })),
+          ...VERIFIED_CITATION_STYLES.map((value) => {
+            const aliases = ALIASES_BY_STYLE.get(value)?.map(
+              ({ alias }) => STYLE_ALIAS_LABELS[alias] ?? alias,
+            );
+            const description =
+              value === 'apa'
+                ? 'The default.'
+                : aliases?.length
+                  ? `Aliases: ${aliases.join(', ')} (normalized with a notice).`
+                  : undefined;
+            return {
+              value,
+              group: 'verified',
+              ...(description && { description }),
+            };
+          }),
           ...FALLBACK_CITATION_STYLES.map(({ value, note }) => ({
             value,
             group: 'falls back to APA',
@@ -276,7 +294,7 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
         notes: [
           'Styles in the verified group render distinctly upstream; any other current independent CSL style id is accepted and checked on first use.',
           'The upstream renders an unknown, retired, dependent, or wrong-case style id as APA without saying so; datacite_get_citation detects that and rejects the style instead.',
-          'Style ids are lowercase (IEEE is sent as ieee). A journal-specific dependent style needs its independent parent style id.',
+          'Style ids are lowercase (IEEE is sent as ieee). Aliases mla and Modern Language Association (any case) resolve to modern-language-association with a notice. A journal-specific dependent style needs its independent parent style id.',
         ],
       };
     case 'citation_locales':
@@ -303,6 +321,12 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
             label: '10.5061/dryad.234',
             description:
               'Also doi:…, info:doi/…, https://doi.org/…, http://dx.doi.org/…, or a %2F-encoded DOI. Trimmed, prefix stripped, lowercased; must match 10.<4–9 digits>/<suffix>. A doi.org URL is percent-decoded; other forms only when not already DOI-shaped, so a DOI containing a literal % is passed as written.',
+          },
+          {
+            value: 'IGSN',
+            label: 'doi:*/ieuhm0001',
+            description:
+              'DataCite stores IGSNs (physical sample identifiers) as DOI suffixes under catalog prefixes (e.g. 10.58052, 10.60516); find a bare IGSN with datacite_search_works query "doi:*/<igsn>" (e.g. doi:*/ieuhm0001).',
           },
           {
             value: 'ORCID iD',
@@ -377,12 +401,12 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
           {
             value: 'event_data',
             description:
-              'Event Data (2026 scope) carries citation and reference links — mostly harvested from Crossref — plus parts, versions, and usage; relation tracing reads only its citation links. Set event_offset: 0 for Event-Data-only tracing, then use coverage.eventData.nextEventOffset with the same DOI and filters. One upstream page is read per call; the 10,000-result ceiling is not exhaustion. Ordering may change between calls; this is not a snapshot.',
+              'Event Data (2026 scope) carries citation and reference links — mostly harvested from Crossref — plus parts, versions, and usage; relation tracing reads citation links by default, plus part links (HasPart, IsPartOf) when requested in relation_types. Set event_offset: 0 for Event-Data-only tracing, then use coverage.eventData.nextEventOffset with the same DOI and filters. One upstream page is read per call; the 10,000-result ceiling is not exhaustion. Ordering may change between calls; this is not a snapshot.',
           },
           {
             value: 'relation_absence',
             description:
-              'Relations exist only where depositors asserted them or a citation link was harvested; an absent edge or a zero count is not evidence that none exists.',
+              'Relations exist only where depositors asserted them or an Event Data link was harvested; an absent edge or a zero count is not evidence that none exists.',
           },
           {
             value: 'rate_limits',

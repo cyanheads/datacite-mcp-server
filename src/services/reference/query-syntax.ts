@@ -37,6 +37,10 @@ const COORDINATE_FIELDS = [
 const FLAT_ARRAY_CAVEAT =
   "A work's locations are indexed as one flat list, so clauses ANDed on two coordinate paths can each match a different location or polygon vertex; datacite_search_works bbox flags such works with inBbox false.";
 
+/** Why related-identifier and relation-type clauses ANDed together can match across entries: neither list is nested upstream. */
+const FLAT_RELATIONS_CAVEAT =
+  'relatedIdentifiers and relatedItems are indexed as flat lists, so ANDing an identifier with a relationType can match different entries on the same record.';
+
 /** Field paths verified live against `/dois`, with what each matches. */
 export const VERIFIED_QUERY_FIELDS: ReadonlyArray<{ description: string; value: string }> = [
   { value: 'titles.title', description: 'Title text (analyzed).' },
@@ -82,12 +86,17 @@ export const VERIFIED_QUERY_FIELDS: ReadonlyArray<{ description: string; value: 
   },
   { value: 'types.resourceTypeGeneral', description: 'resourceTypeGeneral, e.g. Dataset.' },
   {
+    value: 'identifiers.identifier',
+    description:
+      'Alternate identifier as deposited, including legacy IGSN handles (e.g. "10273/IEUHM0001").',
+  },
+  {
     value: 'relatedIdentifiers.relatedIdentifier',
-    description: 'A related identifier exactly as stored (bare DOI or a doi.org URL).',
+    description: `A related identifier exactly as stored (bare DOI or a doi.org URL). ${FLAT_RELATIONS_CAVEAT}`,
   },
   {
     value: 'relatedIdentifiers.relationType',
-    description: 'Relation type — case-sensitive (IsSupplementTo, not issupplementto).',
+    description: `Relation type — case-sensitive (IsSupplementTo, not issupplementto). ${FLAT_RELATIONS_CAVEAT}`,
   },
   { value: 'citationCount', description: 'Citation count; ranges as citationCount:[10 TO *].' },
   { value: 'doi', description: 'The DOI, lowercase.' },
@@ -98,6 +107,7 @@ export const KNOWN_QUERY_FIELDS = new Set([
   ...VERIFIED_QUERY_FIELDS.map((field) => field.value),
   // OpenSearch's field-existence query, _exists_:<field path>.
   '_exists_',
+  'contributors.affiliation.affiliationIdentifier',
   'contributors.affiliation.name',
   'contributors.contributorType',
   'contributors.nameIdentifiers.nameIdentifier',
@@ -111,8 +121,8 @@ export const KNOWN_QUERY_FIELDS = new Set([
   'formats',
   'fundingReferences.awardTitle',
   'fundingReferences.funderIdentifier',
-  'identifiers.identifier',
   'identifiers.identifierType',
+  'provider_id',
   'relatedIdentifiers.relatedIdentifierType',
   // The related-item paths datacite_trace_relations queries for reverse relations.
   'relatedItems.relatedItemIdentifier.relatedItemIdentifier',

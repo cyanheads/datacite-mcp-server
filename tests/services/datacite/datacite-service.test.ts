@@ -290,17 +290,16 @@ describe('request URL length', () => {
       },
       {
         ...SEARCH,
-        query: '(glacier) AND subjects.subject:"Ice sheets"',
+        query:
+          '(glacier) AND (creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987")) AND subjects.subject:"Ice sheets" AND provider_id:"kadq"',
         withGeoLocations: true,
         filters: {
           affiliationCountry: 'CH',
-          affiliationId: '05gq02987',
           clientIds: ['ethz.wgms', 'cern.zenodo'],
           fundedBy: '021nxhr62',
           includeFunderChildOrganizations: true,
           licenses: ['cc by 4.0'],
           minCitations: 3,
-          providerIds: ['kadq'],
           resourceTypeIds: ['dataset', 'software'],
         },
       },

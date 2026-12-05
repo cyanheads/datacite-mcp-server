@@ -31,6 +31,7 @@ import {
   looksLikeOrcid,
   looksLikeRor,
   normalizeCountry,
+  normalizeDoi,
   normalizeFunderId,
   normalizeLanguage,
   normalizeOrcid,
@@ -38,6 +39,7 @@ import {
 } from '@/services/datacite/normalize.js';
 import {
   affiliationNameClause,
+  affiliationRorClause,
   anyPhrase,
   bboxClause,
   composeQuery,
@@ -49,6 +51,7 @@ import {
   PLACE_SUBSTRING_MAX_CHARS,
   phrase,
   placeClause,
+  providerIdsClause,
   singleLine,
   stableHash,
   yearRangeClause,
@@ -89,6 +92,19 @@ const START_CURSOR = { literals: ['*'] };
 
 /** The notice for a place matched exactly, whichever limit sent it there. */
 const PLACE_EXACT_NOTICE = `place matched whole deposited place names exactly and case-sensitively, since one of the case forms it is tried in is over ${PLACE_SUBSTRING_MAX_CHARS} characters or matching inside place names would make the request longer than DataCite accepts; pass a shorter part of it to match inside place names.`;
+
+/**
+ * A single ASCII alphanumeric token of at least 5 characters carrying both a
+ * letter and a digit — the shape of a bare IGSN such as `IEUHM0001` or
+ * `AU6801740`, excluding plain words, years, short formulas (`CO2`), DOIs, and
+ * multi-word queries. Uses three simple non-backtracking patterns (linear time).
+ */
+function bareIgsnToken(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!/^[A-Za-z0-9]{5,}$/.test(trimmed)) return undefined;
+  if (!/[A-Za-z]/.test(trimmed) || !/\d/.test(trimmed)) return undefined;
+  return trimmed.toLowerCase();
+}
 
 /**
  * The URI path of a Creative Commons SPDX id: CC0 1.0, and the six CC BY licenses
@@ -154,16 +170,13 @@ const AppliedFiltersSchema = z
   .object({
     resource_types: z.string().optional().describe('resource-type-id as sent.'),
     creator: z.string().optional().describe('Creator clause as sent.'),
-    affiliation: z
-      .string()
-      .optional()
-      .describe('affiliation-id or affiliation-name clause as sent.'),
+    affiliation: z.string().optional().describe('Affiliation clause as sent.'),
     affiliation_country: z.string().optional().describe('affiliation-country as sent.'),
     funder: z.string().optional().describe('funded-by or funder clause as sent.'),
     subject: z.string().optional().describe('Subject clause as sent.'),
     fields_of_science: z.string().optional().describe('Field-of-science clause as sent.'),
     repository_ids: z.string().optional().describe('client-id as sent.'),
-    provider_ids: z.string().optional().describe('provider-id as sent.'),
+    provider_ids: z.string().optional().describe('Provider clause as sent.'),
     licenses: z.string().optional().describe('license as sent.'),
     language: z.string().optional().describe('Language clause as sent.'),
     place: z.string().optional().describe('Place clause as sent.'),
@@ -182,13 +195,11 @@ const facetList = (list: RawFacet[] | undefined) =>
 /** The input, by its appliedFilters key, that sets each `/dois` parameter filter. */
 const FILTER_INPUTS = {
   affiliationCountry: 'affiliation_country',
-  affiliationId: 'affiliation',
   clientIds: 'repository_ids',
   fundedBy: 'funder',
   includeFunderChildOrganizations: 'funder',
   licenses: 'licenses',
   minCitations: 'min_citations',
-  providerIds: 'provider_ids',
   resourceTypeIds: 'resource_types',
 } as const satisfies Record<keyof WorkSearchFilters, keyof AppliedFilters>;
 
@@ -287,7 +298,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     {
       reason: 'request_too_long',
       code: JsonRpcErrorCode.ValidationError,
-      when: `The request URL would be longer than the ${num(MAX_URL_CHARS)} bytes DataCite accepts, checked before any request: each non-Latin letter or escaped punctuation mark in text, query, or a name filter takes several bytes, and an affiliation name is sent twice.`,
+      when: `The request URL would be longer than the ${num(MAX_URL_CHARS)} bytes DataCite accepts, checked before any request: each non-Latin letter or escaped punctuation mark in text, query, or a name filter takes several bytes, and an affiliation is sent twice.`,
       severity: 'notice',
       recovery:
         'Shorten or drop the inputs this error names, largest first; each non-Latin letter or escaped punctuation mark takes several bytes of the request URL, so search a few distinctive words rather than a whole passage.',
@@ -313,7 +324,7 @@ export const searchWorksTool = tool('datacite_search_works', {
 
   input: z.object({
     text: optionalString(z.string().max(MAX_CHARS.query)).describe(
-      'Plain words and phrases, searched literally: query-syntax characters are escaped, so "Climate change: impacts" works. Angle brackets are removed; nonblank text with no remaining searchable clause is rejected. Blank text is unset. Terms are ANDed.',
+      'Plain words and phrases, searched literally: query-syntax characters are escaped, so "Climate change: impacts" works. A single DOI in any accepted form (doi.org / dx.doi.org URL, doi:, info:doi/, %2F-encoded, or bare) is normalized to its bare lowercase DOI before escaping; multi-word text stays untouched. Angle brackets are removed; nonblank text with no remaining searchable clause is rejected. Blank text is unset. Terms are ANDed.',
     ),
     query: optionalString(z.string().max(MAX_CHARS.query)).describe(
       'OpenSearch query-string syntax — field paths (titles.title:"…", creators.name:…, relatedIdentifiers.relationType:…), AND/OR/NOT, ranges, wildcards. Field paths: datacite_list_reference topic query_syntax. ANDed with text and the filters.',
@@ -383,7 +394,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         ),
     ).describe('ISO 639-1 language code of the work, any case (en, de).'),
     place: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A place name, matched anywhere inside deposited place names, so India also matches Indiana. Tried as typed, in lowercase, in uppercase, with every word capitalized, and with the first word capitalized: give a multi-word name its usual capitalization (Gulf of Mexico). For one exact, case-sensitive name, use query geoLocations.geoLocationPlace:"Svalbard" instead.',
+      'A place name, matched anywhere inside deposited place names, so India also matches Indiana. Tried as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized. For one exact, case-sensitive name, use query geoLocations.geoLocationPlace:"Svalbard" instead.',
     ),
     // Strict, as the tool's own input is: a box under other keys (minLon, xmin, West) would otherwise read as all sides unset and search unfiltered.
     bbox: z
@@ -459,11 +470,16 @@ export const searchWorksTool = tool('datacite_search_works', {
         z
           .object({
             doi: z.string().describe('DOI, lowercase — pass to datacite_get_work.'),
-            title: z.string().optional().describe('First title.'),
+            title: z
+              .string()
+              .optional()
+              .describe(
+                'First title, as plain text: formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
+              ),
             creators: z
               .array(z.string())
               .describe(
-                'First five creator names, as plain text: formatting tags removed, entities decoded once.',
+                'First five creator names, as plain text: formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
               ),
             creatorCount: z.number().describe('Total creators.'),
             publicationYear: z.number().optional().describe('Publication year.'),
@@ -472,7 +488,12 @@ export const searchWorksTool = tool('datacite_search_works', {
               .optional()
               .describe('resourceTypeGeneral, e.g. Dataset.'),
             resourceType: z.string().optional().describe('Free-text resource type.'),
-            publisher: z.string().optional().describe('Publisher name, as plain text.'),
+            publisher: z
+              .string()
+              .optional()
+              .describe(
+                'Publisher name, as plain text: formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
+              ),
             repositoryId: z.string().optional().describe('Repository id (repository_ids filter).'),
             repositoryName: z.string().optional().describe('Repository name.'),
             providerId: z
@@ -644,7 +665,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       applied[filter] = clause;
     };
     const query = input.query ? singleLine(input.query) : undefined;
-    const text = input.text ? escapeQueryText(input.text) : undefined;
+    const text = input.text ? escapeQueryText(normalizeDoi(input.text) ?? input.text) : undefined;
     if (input.text !== undefined && text === '') {
       throw ctx.fail('invalid_text', 'text has no searchable literal clause after escaping.');
     }
@@ -694,8 +715,7 @@ export const searchWorksTool = tool('datacite_search_works', {
             ),
           );
         }
-        filters.affiliationId = ror;
-        applied.affiliation = `affiliation-id=${ror}`;
+        addClause('affiliation', affiliationRorClause(ror));
       } else {
         addClause('affiliation', affiliationNameClause(singleLine(input.affiliation)));
       }
@@ -833,8 +853,8 @@ export const searchWorksTool = tool('datacite_search_works', {
     }
 
     if (input.provider_ids) {
-      filters.providerIds = [...new Set(input.provider_ids.map((id) => id.toLowerCase()))];
-      applied.provider_ids = `provider-id=${filters.providerIds.join(',')}`;
+      const providerIds = [...new Set(input.provider_ids.map((id) => id.toLowerCase()))];
+      addClause('provider_ids', providerIdsClause(providerIds));
     }
 
     if (input.licenses) {
@@ -1064,6 +1084,12 @@ export const searchWorksTool = tool('datacite_search_works', {
     const rankedCeilingReached = !cursorMode && nextPage === undefined && page * limit < total;
     if (total === 0) {
       notices.push('No DataCite works matched.');
+      const igsnToken = input.text ? bareIgsnToken(input.text) : undefined;
+      if (igsnToken) {
+        notices.push(
+          `If this is a bare IGSN physical-sample identifier, DataCite stores IGSNs as DOI suffixes under catalog prefixes; try query doi:*/${igsnToken}.`,
+        );
+      }
       const unknownField = query ? unknownFieldPrefix(query) : undefined;
       if (unknownField) {
         notices.push(
@@ -1076,7 +1102,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         );
       }
       if (filters.licenses) notices.push(licensesZeroHitNotice(filters.licenses));
-      if (filters.clientIds || filters.providerIds) {
+      if (filters.clientIds || applied.provider_ids) {
         notices.push('Confirm the repository or provider ids with datacite_search_repositories.');
       }
       if (creatorIsName) {
@@ -1091,7 +1117,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       }
       if (place?.match === 'substring') {
         notices.push(
-          'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, and with the first word capitalized; give a multi-word name its usual capitalization (Gulf of Mexico), or try one word of it.',
+          'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized; give a name with other mixed capitalization as deposited, or try one word of it.',
         );
       }
       if (bbox) {

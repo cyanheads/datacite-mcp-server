@@ -783,7 +783,13 @@ describe('page shapes and required enrichment', () => {
 
 describe('request parameters', () => {
   it('sends every filter as its named parameter or query clause, normalized', async () => {
-    const { http } = zeroHits();
+    const { http } = initServices([
+      {
+        match: onPath('https://api.ror.org', '/v2/organizations'),
+        respond: json({ number_of_results: 0, items: [] }),
+      },
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+    ]);
     const result = await run({
       text: 'glacier',
       creator: 'https://orcid.org/0000-0002-1825-0097',
@@ -805,17 +811,17 @@ describe('request parameters', () => {
     const query =
       '(glacier) AND ' +
       'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097") AND ' +
+      '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987")) AND ' +
       'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001") AND ' +
       'subjects.subject:"Glaciology" AND ' +
       'subjects.subject:("FOS: Earth and related environmental sciences") AND ' +
+      'provider_id:"kadq" AND ' +
       'language:en AND geoLocations.geoLocationPlace:(*Alps* OR *alps* OR *ALPS*) AND publicationYear:[2010 TO 2020]';
-    const url = requestUrl(http);
+    const url = requestUrl(http, 1);
     expect(Object.fromEntries(url.searchParams)).toEqual({
       query,
       'resource-type-id': 'dataset',
       'client-id': 'ethz.wgms',
-      'provider-id': 'kadq',
-      'affiliation-id': '05gq02987',
       'affiliation-country': 'CH',
       license: 'cc-by-4.0',
       'has-citations': '2',
@@ -834,14 +840,15 @@ describe('request parameters', () => {
       resource_types: 'resource-type-id=dataset',
       creator:
         'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097")',
-      affiliation: 'affiliation-id=05gq02987',
+      affiliation:
+        '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987"))',
       affiliation_country: 'affiliation-country=CH',
       funder:
         'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001")',
       subject: 'subjects.subject:"Glaciology"',
       fields_of_science: 'subjects.subject:("FOS: Earth and related environmental sciences")',
       repository_ids: 'client-id=ethz.wgms',
-      provider_ids: 'provider-id=kadq',
+      provider_ids: 'provider_id:"kadq"',
       licenses: 'license=cc-by-4.0',
       language: 'language:en',
       place: 'geoLocations.geoLocationPlace:(*Alps* OR *alps* OR *ALPS*)',
@@ -853,25 +860,144 @@ describe('request parameters', () => {
     );
   });
 
-  it('never sends the user-id, funder-id, subject, published, or field-of-science filters', async () => {
-    const { http } = zeroHits();
+  it('never sends the user-id, affiliation-id, provider-id, funder-id, subject, published, or field-of-science filters', async () => {
+    const { http } = initServices([
+      {
+        match: onPath('https://api.ror.org', '/v2/organizations'),
+        respond: json({ number_of_results: 0, items: [] }),
+      },
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+    ]);
     await run({
       creator: '0000000218250097',
+      affiliation: '05gq02987',
       funder: '100000001',
       subject: 'Glaciology',
       fields_of_science: ['nanotechnology'],
+      provider_ids: ['dryad'],
       published_from: 2020,
     });
-    const keys = [...requestUrl(http).searchParams.keys()];
-    for (const banned of ['user-id', 'funder-id', 'subject', 'published', 'field-of-science']) {
+    const keys = [...requestUrl(http, 1).searchParams.keys()];
+    for (const banned of [
+      'user-id',
+      'affiliation-id',
+      'provider-id',
+      'funder-id',
+      'subject',
+      'published',
+      'field-of-science',
+    ]) {
       expect(keys).not.toContain(banned);
     }
-    expect(requestUrl(http).searchParams.get('query')).toBe(
+    expect(requestUrl(http, 1).searchParams.get('query')).toBe(
       'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097") AND ' +
+        '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987")) AND ' +
         'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001") AND ' +
         'subjects.subject:"Glaciology" AND ' +
-        'subjects.subject:("FOS: Nanotechnology" OR "FOS: Nano-technology") AND publicationYear:[2020 TO *]',
+        'subjects.subject:("FOS: Nanotechnology" OR "FOS: Nano-technology") AND ' +
+        'provider_id:"dryad" AND publicationYear:[2020 TO *]',
     );
+  });
+
+  it.each([
+    { label: 'bare ROR', affiliation: '00ysfqy60' },
+    { label: 'ror.org URL', affiliation: 'https://ror.org/00YSFQY60' },
+  ])(
+    'sends an affiliation $label as a creator/contributor query clause covering bare and URL forms, never affiliation-id',
+    async ({ affiliation }) => {
+      const { http } = zeroHits();
+      const expectedClause =
+        '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))';
+      const result = await run({ affiliation });
+      const url = requestUrl(http);
+      expect(url.searchParams.has('affiliation-id')).toBe(false);
+      expect(url.searchParams.get('query')).toBe(expectedClause);
+      expect(output(result).effectiveQuery).toBe(expectedClause);
+      expect(output(result).appliedFilters).toEqual({ affiliation: expectedClause });
+      const text = markdownText(contentText(result));
+      expect(text).toContain(`affiliation → ${expectedClause}`);
+    },
+  );
+
+  it.each([
+    { label: 'single provider', provider_ids: ['DRYAD'], clause: 'provider_id:"dryad"' },
+    { label: 'hyphenated provider', provider_ids: ['TIB-1'], clause: 'provider_id:"tib-1"' },
+    {
+      label: 'multiple deduplicated providers',
+      provider_ids: ['CERN', 'dryad', 'cern'],
+      clause: 'provider_id:("cern" OR "dryad")',
+    },
+  ])(
+    'sends $label as a quoted provider_id query clause, never provider-id',
+    async ({ provider_ids, clause }) => {
+      const { http } = zeroHits();
+      const result = await run({ provider_ids });
+      const url = requestUrl(http);
+      expect(url.searchParams.has('provider-id')).toBe(false);
+      expect(url.searchParams.get('query')).toBe(clause);
+      expect(output(result).effectiveQuery).toBe(clause);
+      expect(output(result).appliedFilters).toEqual({ provider_ids: clause });
+      const text = markdownText(contentText(result));
+      expect(text).toContain(`provider_ids → ${clause}`);
+      expect(output(result).notice).toContain(
+        'Confirm the repository or provider ids with datacite_search_repositories.',
+      );
+      expect(text).toContain(
+        'Confirm the repository or provider ids with datacite_search_repositories.',
+      );
+    },
+  );
+
+  it('ANDs affiliation ROR and provider_ids in query alongside client-id, and fingerprints both in cursors', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois', param('page[cursor]', '1')),
+        respond: json({
+          data: [row('10.1234/first', { created: '2026-01-01T00:00:00Z' })],
+          meta: { total: 2 },
+          links: { next: 'https://api.datacite.org/dois?page%5Bcursor%5D=page-two' },
+        }),
+      },
+      {
+        match: dataCite('/dois', param('page[cursor]', 'page-two')),
+        respond: json({
+          data: [row('10.1234/second', { created: '2026-01-02T00:00:00Z' })],
+          meta: { total: 2 },
+        }),
+      },
+    ]);
+    const affClause =
+      '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))';
+    const provClause = 'provider_id:("dryad" OR "cern")';
+    const expectedQuery = `${affClause} AND ${provClause}`;
+    const baseInput = {
+      repository_ids: ['pangaea.repository'],
+      affiliation: '00ysfqy60',
+      provider_ids: ['dryad', 'cern'],
+      limit: 1,
+    };
+
+    const first = await run({ ...baseInput, cursor: '*' });
+    const firstUrl = requestUrl(http, 0);
+    expect(firstUrl.searchParams.get('client-id')).toBe('pangaea.repository');
+    expect(firstUrl.searchParams.has('affiliation-id')).toBe(false);
+    expect(firstUrl.searchParams.has('provider-id')).toBe(false);
+    expect(firstUrl.searchParams.get('query')).toBe(expectedQuery);
+    const nextCursor = output(first).nextCursor;
+    expect(nextCursor).toBeDefined();
+
+    const second = await run({ ...baseInput, cursor: nextCursor });
+    expect(second.isError).toBeFalsy();
+    expect(output(second).works.map((w) => w.doi)).toEqual(['10.1234/second']);
+    expect(output(second).nextCursor).toBeUndefined();
+
+    const changedAff = await run({ ...baseInput, affiliation: '05gq02987', cursor: nextCursor });
+    expect(changedAff.isError).toBe(true);
+    expect(toolError(changedAff).data?.reason).toBe('invalid_cursor');
+
+    const changedProv = await run({ ...baseInput, provider_ids: ['dryad'], cursor: nextCursor });
+    expect(changedProv.isError).toBe(true);
+    expect(toolError(changedProv).data?.reason).toBe('invalid_cursor');
   });
 
   it('matches a creator and funder name as a proximity phrase within one value, and an affiliation as a phrase', async () => {
@@ -898,6 +1024,16 @@ describe('request parameters', () => {
 
   it.each([
     { place: 'norway', clause: 'geoLocations.geoLocationPlace:(*norway* OR *NORWAY* OR *Norway*)' },
+    {
+      place: 'gulf of mexico',
+      clause:
+        'geoLocations.geoLocationPlace:(*gulf\\ of\\ mexico* OR *GULF\\ OF\\ MEXICO* OR *Gulf\\ Of\\ Mexico* OR *Gulf\\ of\\ Mexico* OR *Gulf\\ of\\ mexico*)',
+    },
+    {
+      place: 'the isle of man',
+      clause:
+        'geoLocations.geoLocationPlace:(*the\\ isle\\ of\\ man* OR *THE\\ ISLE\\ OF\\ MAN* OR *The\\ Isle\\ Of\\ Man* OR *The\\ Isle\\ of\\ Man* OR *The\\ isle\\ of\\ man*)',
+    },
     {
       place: 'Yaquina Bay, OR',
       clause:
@@ -1413,7 +1549,7 @@ describe('bbox', () => {
     const result = await run({ place: 'colorado', language: 'en', bbox: COLORADO });
     const notice = [
       'No DataCite works matched.',
-      'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, and with the first word capitalized; give a multi-word name its usual capitalization (Gulf of Mexico), or try one word of it.',
+      'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized; give a name with other mixed capitalization as deposited, or try one word of it.',
       'bbox matches only works that deposit coordinates (a point, box, or polygon); place reaches works that name a place without them.',
       'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
     ].join(' ');
@@ -2307,28 +2443,55 @@ describe('request URL length', () => {
       funder: '021nxhr62',
       include_child_funders: true,
       repository_ids: ['dryad.dryad'],
+      provider_ids: ['dryad', 'cern'],
       language: 'en',
       published_from: 2010,
       min_citations: 2,
     });
     /**
-     * &funded-by=021nxhr62 (20) + &include-funder-child-organizations=true (40); &affiliation-id=05gq02987 (25);
-     * &client-id=dryad.dryad (22); &has-citations=2 (16); +AND+language%3Aen (18); +AND+publicationYear%3A%5B2010+TO+*%5D (38).
+     * &funded-by=021nxhr62 (20) + &include-funder-child-organizations=true (40); &client-id=dryad.dryad (22);
+     * &has-citations=2 (16); affiliation ROR clause (+AND+ …, 237); provider_ids clause (+AND+ …, 50);
+     * +AND+language%3Aen (18); +AND+publicationYear%3A%5B2010+TO+*%5D (38).
      */
     const error = expectTooLong(
       result,
-      'This search would send DataCite a 12,461-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,951 bytes), `funder` (60 bytes), `published` (38 bytes), `affiliation` (25 bytes), `repository_ids` (22 bytes), `language` (18 bytes), `min_citations` (16 bytes).',
+      'This search would send DataCite a 12,723-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,951 bytes), `affiliation` (237 bytes), `funder` (60 bytes), `provider_ids` (50 bytes), `published` (38 bytes), `repository_ids` (22 bytes), `language` (18 bytes), `min_citations` (16 bytes).',
     );
     expect(error.data?.inputs).toEqual([
       { input: 'text', bytes: 11_951 },
+      { input: 'affiliation', bytes: 237 },
       { input: 'funder', bytes: 60 },
+      { input: 'provider_ids', bytes: 50 },
       { input: 'published', bytes: 38 },
-      { input: 'affiliation', bytes: 25 },
       { input: 'repository_ids', bytes: 22 },
       { input: 'language', bytes: 18 },
       { input: 'min_citations', bytes: 16 },
     ]);
     expect(http.calls).toHaveLength(0);
+  });
+
+  it('accounts for affiliation ROR and provider_ids clauses when worksSearchFits triggers the place fallback', async () => {
+    const { http } = served();
+    // 1,195 Cyrillic letters + Alps substring fits alone, but adding affiliation ROR (237) + provider_ids (50) pushes worksSearchFits over.
+    const text = 'д'.repeat(1195);
+    const substringQuery = `(${text}) AND ${placeClause('Alps').clause}`;
+    expect(worksSearchFits(substringQuery, {})).toBe(true);
+    const result = await run({
+      text,
+      affiliation: '05gq02987',
+      provider_ids: ['dryad', 'cern'],
+      place: 'Alps',
+    });
+    expect(result.isError).toBeFalsy();
+    const sentQuery = requestUrl(http).searchParams.get('query') ?? '';
+    expect(sentQuery).toContain(
+      '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987"))',
+    );
+    expect(sentQuery).toContain('provider_id:("dryad" OR "cern")');
+    expect(sentQuery).toContain('geoLocations.geoLocationPlace:"Alps"');
+    expect(output(result).appliedFilters.place).toBe('geoLocations.geoLocationPlace:"Alps"');
+    expect(output(result).notice).toContain(PLACE_EXACT_NOTICE);
+    expect(markdownText(contentText(result))).toContain(PLACE_EXACT_NOTICE);
   });
 
   it('sends an 8,201-byte request and rejects an 8,202-byte one unsent', async () => {
@@ -2466,6 +2629,67 @@ describe('declared errors', () => {
     expect(requestUrl(http).searchParams.get('query')).toBe(effective);
     expect(output(result).effectiveQuery).toBe(effective);
     expect(contentText(result)).toContain(`Query: \`${effective}\``);
+  });
+
+  it.each([
+    {
+      text: 'https://doi.org/10.5281/zenodo.4448355',
+      effective: '(10.5281/zenodo.4448355)',
+    },
+    {
+      text: 'http://dx.doi.org/10.5061/dryad.234',
+      effective: '(10.5061/dryad.234)',
+    },
+    {
+      text: 'doi:10.5061/dryad.234',
+      effective: '(10.5061/dryad.234)',
+    },
+    {
+      text: 'DOI: 10.5061/DRYAD.234',
+      effective: '(10.5061/dryad.234)',
+    },
+    {
+      text: 'info:doi/10.5061/dryad.234',
+      effective: '(10.5061/dryad.234)',
+    },
+    {
+      text: '10.5061%2Fdryad.234',
+      effective: '(10.5061/dryad.234)',
+    },
+    {
+      text: '10.5281/ZENODO.4448355',
+      effective: '(10.5281/zenodo.4448355)',
+    },
+    {
+      text: 'https://doi.org/10.1002/(SICI)1097-0258(19980815)17:15<1661::AID-SIM968>3.0.CO;2-2',
+      effective:
+        '(10.1002/\\(sici\\)1097\\-0258\\(19980815\\)17\\:15 1661\\:\\:aid\\-sim968 3.0.co;2\\-2)',
+    },
+  ])(
+    'normalizes single-DOI text $text to escaped bare lowercase DOI without extra notice',
+    async ({ text, effective }) => {
+      const { http } = initServices([
+        {
+          match: dataCite('/dois'),
+          respond: json(doiList([row('10.5281/zenodo.4448355')])),
+        },
+      ]);
+      const result = await run({ text });
+      expect(result.isError).toBeFalsy();
+      expect(requestUrl(http).searchParams.get('query')).toBe(effective);
+      expect(output(result).effectiveQuery).toBe(effective);
+      expect(output(result).notice).toBeUndefined();
+      expect(contentText(result)).toContain(`Query: \`${effective}\``);
+    },
+  );
+
+  it('leaves multi-word text containing a DOI URL untouched', async () => {
+    const { http } = zeroHits();
+    const result = await run({ text: 'dataset https://doi.org/10.5281/zenodo.4448355' });
+    const expected = '(dataset https\\://doi.org/10.5281/zenodo.4448355)';
+    expect(requestUrl(http).searchParams.get('query')).toBe(expected);
+    expect(output(result).effectiveQuery).toBe(expected);
+    expect(contentText(result)).toContain(`Query: \`${expected}\``);
   });
 
   const parse400 = () =>
@@ -2742,11 +2966,55 @@ describe('zero-hit notices', () => {
       'No DataCite works matched.',
       "Name matching needs every token in one creator field; try a surname alone or the creator's ORCID iD.",
       "Funder-name matching needs every token in one funding reference; try one distinctive word of the name, or the funder's ROR ID or Crossref Funder ID.",
-      'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, and with the first word capitalized; give a multi-word name its usual capitalization (Gulf of Mexico), or try one word of it.',
+      'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized; give a name with other mixed capitalization as deposited, or try one word of it.',
       'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
     ].join(' ');
     expect(output(result).notice).toBe(notice);
     expect(markdownText(contentText(result))).toContain(notice);
+  });
+
+  it.each([
+    { text: 'IEUHM0001', suggested: 'doi:*/ieuhm0001' },
+    { text: '  AU6801740  ', suggested: 'doi:*/au6801740' },
+    { text: '1234A', suggested: 'doi:*/1234a' },
+  ])(
+    'suggests query $suggested when zero-hit text $text looks like a bare IGSN',
+    async ({ text, suggested }) => {
+      zeroHits();
+      const result = await run({ text });
+      const notice = `No DataCite works matched. If this is a bare IGSN physical-sample identifier, DataCite stores IGSNs as DOI suffixes under catalog prefixes; try query ${suggested}.`;
+      expect(output(result).notice).toBe(notice);
+      expect(markdownText(contentText(result))).toContain(notice);
+    },
+  );
+
+  it.each([
+    'dataset',
+    'xyzzyplugh',
+    '2026',
+    '20260',
+    'CO2',
+    'H2O2',
+    '10.58052/ieuhm0001',
+    'https://doi.org/10.58052/ieuhm0001',
+    '10273/IEUHM0001',
+    'IEUHM0001 core',
+    'IEUHM-0001',
+  ])('does not add the IGSN notice for zero-hit text %j', async (text) => {
+    zeroHits();
+    const result = await run({ text });
+    expect(output(result).notice).toBe('No DataCite works matched.');
+  });
+
+  it('adds no IGSN notice when a bare-IGSN-shaped text query has hits', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: json(doiList([row('10.58052/ieuhm0001')])),
+      },
+    ]);
+    const result = await run({ text: 'IEUHM0001' });
+    expect(output(result).notice).toBeUndefined();
   });
 
   it('adds no name or place fragment for identifier creators and funders without a place', async () => {
@@ -2965,6 +3233,47 @@ describe('row creators and publisher as plain text', () => {
     expect(text).toContain('· **Publisher:** Taylor & Francis\n');
     expect(text).toContain('- **Creators (2):** Ström, Åsa; Kipp & Zonen\n');
     expect(text).not.toMatch(/&(amp|ouml|Aring);/);
+  });
+
+  it('expands DataCite Appendix 3 unknown-value codes and falls back to givenName/familyName on search rows', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: json(
+          doiList([
+            row('10.1234/unknown-row', {
+              titles: [{ title: ':unas' }],
+              creators: [
+                { name: '(:unkn)' },
+                { givenName: 'Ada', familyName: 'Lovelace' },
+                { name: ':unkn, Jane' },
+              ],
+              publisher: ':unav',
+            }),
+          ]),
+        ),
+      },
+    ]);
+    const result = await run({ query: 'doi:"10.1234/unknown-row"' });
+    const [work] = output(result).works;
+    expect(work).toMatchObject({
+      title: 'Unknown value (:unas — value unassigned (e.g., Untitled))',
+      creators: [
+        'Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue))',
+        'Ada Lovelace',
+        'Jane',
+      ],
+      creatorCount: 3,
+      publisher: 'Unknown value (:unav — value unavailable, possibly unknown)',
+    });
+    const text = markdownText(contentText(result));
+    expect(text).toContain('Unknown value (:unas — value unassigned (e.g., Untitled))');
+    expect(text).toContain(
+      'Creators (3): Unknown value (:unkn — known to be unknown (e.g., Anonymous, Inconnue)); Ada Lovelace; Jane',
+    );
+    expect(text).toContain(
+      'Publisher: Unknown value (:unav — value unavailable, possibly unknown)',
+    );
   });
 });
 

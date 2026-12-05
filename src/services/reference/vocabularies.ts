@@ -132,7 +132,7 @@ export const inverseRelationType = (id: string): string => INVERSES.get(id) ?? i
 
 export const resolveRelationType = buildResolver(RELATION_TYPE_IDS.map((id) => ({ id })));
 
-/** The relation types Event Data carries (the citation family). */
+/** The citation relation types read from Event Data by default. */
 export const CITATION_RELATION_TYPES: readonly RelationTypeId[] = [
   'Cites',
   'IsCitedBy',
@@ -141,6 +141,9 @@ export const CITATION_RELATION_TYPES: readonly RelationTypeId[] = [
   'IsSupplementTo',
   'IsSupplementedBy',
 ];
+
+/** The part relation types read from Event Data when explicitly requested. */
+export const PART_RELATION_TYPES: readonly RelationTypeId[] = ['HasPart', 'IsPartOf'];
 
 /** Kebab form Event Data uses (`IsCitedBy` → `is-cited-by`). */
 export const relationTypeKebab = (id: string): string =>

@@ -156,7 +156,7 @@ function citationNotice(
 export const traceRelationsTool = tool('datacite_trace_relations', {
   title: 'Trace DataCite relations',
   description:
-    "Map the relation graph around one DOI — versions, parts, supplements, derivations, documentation, citations, references, and every other DataCite relation type — as nodes and directed edges that keep the relationType exactly as asserted and name each edge's source: the DOI's own metadata, other DataCite records that point at it, or DataCite Event Data (citation links harvested from Crossref and other sources). Accepts any DOI, including a journal article's DOI, to find the datasets and software it cites and those that cite, supplement, or derive from it. DataCite DOIs are hydrated with title, type, year, repository, and citation count; other identifiers stay leaf nodes. Depth 1 by default, at most 2, with a node cap (default 50, max 100) disclosed when it binds. An absent edge is not evidence that no relationship exists.",
+    "Map the relation graph around one DOI — versions, parts, supplements, derivations, documentation, citations, references, and every other DataCite relation type — as nodes and directed edges that keep the relationType exactly as asserted and name each edge's source: the DOI's own metadata, other DataCite records that point at it, or DataCite Event Data (citation links by default, plus HasPart/IsPartOf links when requested in relation_types, harvested from Crossref and other sources). Accepts any DOI, including a journal article's DOI, to find the datasets and software it cites and those that cite, supplement, or derive from it. DataCite DOIs are hydrated with title, type, year, version, repository, and citation count; other identifiers stay leaf nodes. Depth 1 by default, at most 2, with a node cap (default 50, max 100) disclosed when it binds. An absent edge is not evidence that no relationship exists.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -174,7 +174,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       when: `The lookup of DataCite records that point at the root would need a request URL over the ${num(MAX_URL_CHARS)} bytes DataCite accepts (checked before any request), as a DOI with a long non-Latin or punctuation-heavy suffix can; event_offset calls send no such lookup.`,
       severity: 'notice',
       recovery:
-        "A DOI cannot be shortened: drop or narrow relation_types when the error names them, read the DOI's own relations with datacite_get_work, or trace only its Event Data citations with event_offset 0.",
+        "A DOI cannot be shortened: drop or narrow relation_types when the error names them, read the DOI's own relations with datacite_get_work, or trace only its Event Data links with event_offset 0.",
     },
     {
       reason: 'rate_limited',
@@ -207,7 +207,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       .boolean()
       .default(true)
       .describe(
-        'Add Event Data citation links (mostly harvested from Crossref). Citation relation types only.',
+        'Add Event Data links (mostly harvested from Crossref): citation relation types by default, plus HasPart and IsPartOf when requested in relation_types.',
       ),
     max_nodes: countInput(MAX_NODES, 50).describe(
       'Requested node cap including the root, a positive integer (default 50); values above 100 apply 100 with a notice unless strict limits are configured. Filled in order: own-metadata targets, records pointing at the root, Event Data endpoints, then the second hop.',
@@ -219,7 +219,12 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       .object({
         doi: z.string().describe('The root DOI, lowercase.'),
         isDataCiteDoi: z.boolean().describe('Whether DataCite holds a public record for the root.'),
-        title: z.string().optional().describe('Root title.'),
+        title: z
+          .string()
+          .optional()
+          .describe(
+            'Root title, as plain text with DataCite Appendix 3 unknown-value codes expanded.',
+          ),
         resourceTypeGeneral: z.string().optional().describe('Root resourceTypeGeneral.'),
         publicationYear: z.number().optional().describe('Root publication year.'),
         repositoryId: z.string().optional().describe('Root repository id.'),
@@ -247,9 +252,15 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
               ),
             depth: z.number().describe('Hops from the root: 0, 1, or 2.'),
             hydrated: z.boolean().describe('Whether title/type/year came back for this node.'),
-            title: z.string().optional().describe('Title.'),
+            title: z
+              .string()
+              .optional()
+              .describe(
+                'Title, as plain text with DataCite Appendix 3 unknown-value codes expanded.',
+              ),
             resourceTypeGeneral: z.string().optional().describe('resourceTypeGeneral.'),
             publicationYear: z.number().optional().describe('Publication year.'),
+            version: z.string().optional().describe('Version string.'),
             repositoryId: z.string().optional().describe('Repository id.'),
             citationCount: z
               .number()
@@ -322,7 +333,11 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
               .describe(
                 'skipped in event_offset mode; otherwise a reverse query that does not answer fails the whole call.',
               ),
-            total: z.number().describe('Records matching the reverse query upstream.'),
+            total: z
+              .number()
+              .describe(
+                'Records matching the reverse query upstream. Under relation_types, this is an upper bound: DataCite indexes relatedIdentifiers and relatedItems flat, so the DOI and relationType clauses can match different entries on one record; edges are pair-verified client-side.',
+              ),
             fetched: z
               .number()
               .describe(
@@ -332,7 +347,9 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
               .object({
                 total: z
                   .number()
-                  .describe("Records matching the second hop's reverse query upstream."),
+                  .describe(
+                    "Records matching the second hop's reverse query upstream. Under relation_types, this is an upper bound: DataCite indexes relatedIdentifiers and relatedItems flat, so the DOI and relationType clauses can match different entries on one record; edges are pair-verified client-side.",
+                  ),
                 fetched: z
                   .number()
                   .describe(
@@ -350,7 +367,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
             status: z
               .enum(['ok', 'skipped', 'unavailable'])
               .describe(
-                'ok, skipped (disabled or no citation types), or unavailable (did not answer).',
+                'ok, skipped (disabled or relation_types admits no citation or part type), or unavailable (did not answer).',
               ),
             scope: z
               .enum(['both_sides', 'outgoing_to_datacite'])
@@ -393,7 +410,9 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
                 'Continuation state: more raw events, exhausted matching results, the 10,000-ranked-result ceiling, or an uncertain endpoint lookup that must be retried.',
               ),
           })
-          .describe('Event Data citation links.'),
+          .describe(
+            'Event Data links (citation types by default; part types when requested in relation_types).',
+          ),
       })
       .describe('What each source contributed and how much of it was read.'),
   }),
@@ -412,7 +431,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       .string()
       .optional()
       .describe(
-        'Coverage caveats: non-DataCite root, no relations found, Event Data unavailable, records pointing at the DOI left unread (past the 100 one call reads, or past 10 when they are too large to read 100 of) with the datacite_search_works query that lists them all, Event Data objects left out and nodes left unhydrated because DataCite did not answer in time, node cap, unexpanded second hop, neighbours past the second-hop limit, edge cap, uncounted citations.',
+        'Coverage caveats: non-DataCite root, no relations found, Event Data unavailable, records pointing at the DOI left unread (past the 100 one call reads, or past 10 when they are too large to read 100 of; under relation_types, the upstream total is an upper bound because DataCite indexes relatedIdentifiers and relatedItems flat) with the datacite_search_works query that lists matching records (which can include non-paired matches under relation_types), Event Data objects left out and nodes left unhydrated because DataCite did not answer in time, node cap, unexpanded second hop, neighbours past the second-hop limit, edge cap, uncounted citations.',
       ),
   },
 
@@ -514,8 +533,8 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
     const eventDataRead = graph.coverage.eventData.status === 'ok';
     if (!graph.root.isDataCiteDoi) {
       const sources = eventOnly
-        ? 'edges shown come only from Event Data references to confirmed DataCite works'
-        : `edges shown are DataCite records that point at it${eventDataRead ? ' and, from Event Data, the DataCite works its own reference list cites' : ''}`;
+        ? 'edges shown come only from outgoing Event Data links to confirmed DataCite works'
+        : `edges shown are DataCite records that point at it${eventDataRead ? ' and, from Event Data, its outgoing links to confirmed DataCite works' : ''}`;
       // `ids=` returns another agency's DOI as a linking copy; nothing back leaves the agency unknown.
       notices.push(
         graph.nodes[0]?.isDataCiteDoi === false
@@ -536,20 +555,24 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
           ? 'DataCite metadata or Event Data'
           : 'DataCite metadata';
       notices.push(
-        `No relations${input.relation_types ? ' of the requested relation_types' : ''} were found in ${searched}. Relations exist only where depositors asserted them or a citation link was harvested; this is not evidence that none exist.`,
+        `No relations${input.relation_types ? ' of the requested relation_types' : ''} were found in ${searched}. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.`,
       );
     }
     if (graph.coverage.eventData.status === 'unavailable') {
       notices.push(
         eventOnly
           ? 'Event Data did not return the requested page; retry the same event_offset. No continuation progress is claimed.'
-          : 'Event Data did not answer, so harvested citation links (mostly from journal articles) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.',
+          : 'Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.',
       );
     }
     const { reverseMetadata } = graph.coverage;
+    const flatIndexCaveat =
+      'DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries';
     /** A reverse read the first page's related identifiers stopped at that page. */
     const largeRecords = (pointedAt: string, reader: string, listed: number, read: ReverseRead) =>
-      `The DataCite records that point at ${pointedAt} are large (the first ${num(read.fetched)} list ${num(listed)} related identifiers between them), so ${reader} read ${num(read.fetched)} of the ${num(read.total)} rather than up to ${REVERSE_PAGE_SIZE}`;
+      relationTypes
+        ? `The DataCite records matching the reverse query for ${pointedAt} are large (the first ${num(read.fetched)} list ${num(listed)} related identifiers between them), so ${reader} read ${num(read.fetched)} of ${num(read.total)} matching records (an upper bound under relation_types — ${flatIndexCaveat}) rather than up to ${REVERSE_PAGE_SIZE}`
+        : `The DataCite records that point at ${pointedAt} are large (the first ${num(read.fetched)} list ${num(listed)} related identifiers between them), so ${reader} read ${num(read.fetched)} of the ${num(read.total)} rather than up to ${REVERSE_PAGE_SIZE}`;
     /**
      * The query the root's reverse read sent, when the query input of datacite_search_works
      * takes it and every page of that search fits DataCite's URL limit.
@@ -561,7 +584,9 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
         ? reverseQuery
         : undefined;
     const listAll = searchQuery
-      ? `; pass query ${searchQuery} to datacite_search_works to list them all`
+      ? relationTypes
+        ? `; pass query ${searchQuery} to datacite_search_works to list all matching records (which can include non-paired matches)`
+        : `; pass query ${searchQuery} to datacite_search_works to list them all`
       : '';
     // Event-Data-only mode reads no reverse records (total and fetched are both 0).
     const reverseShort = reverseMetadata.total > reverseMetadata.fetched;
@@ -571,7 +596,9 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       );
     } else if (reverseShort) {
       notices.push(
-        `This call read ${num(reverseMetadata.fetched)} of the ${num(reverseMetadata.total)} DataCite records that point at this DOI${relationTypes ? ' with the requested relation_types' : ''} (at most ${REVERSE_PAGE_SIZE} per call)${listAll}.`,
+        relationTypes
+          ? `This call read ${num(reverseMetadata.fetched)} of ${num(reverseMetadata.total)} DataCite records matching the reverse query for this DOI and relation_types (an upper bound — ${flatIndexCaveat}; at most ${REVERSE_PAGE_SIZE} per call)${listAll}.`
+          : `This call read ${num(reverseMetadata.fetched)} of the ${num(reverseMetadata.total)} DataCite records that point at this DOI (at most ${REVERSE_PAGE_SIZE} per call)${listAll}.`,
       );
     }
     if (largeReverse.secondHop !== undefined && reverseMetadata.secondHop) {
@@ -608,7 +635,11 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       // With no step left, a search still lists the records pointing at the root, when there are any.
       if (steps.length === 0 && reverseMetadata.total > 0 && searchQuery) {
         steps.push(
-          `pass ${reverseShort ? 'the query above' : `query ${searchQuery}`} to datacite_search_works to list the DataCite records that point at this DOI`,
+          relationTypes
+            ? reverseShort
+              ? 'pass the query above to datacite_search_works to list matching DataCite records (which can include non-paired matches)'
+              : `pass query ${searchQuery} to datacite_search_works to list matching DataCite records (which can include non-paired matches because ${flatIndexCaveat})`
+            : `pass ${reverseShort ? 'the query above' : `query ${searchQuery}`} to datacite_search_works to list the DataCite records that point at this DOI`,
         );
       }
       notices.push(
@@ -703,8 +734,8 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
     lines.push(
       '',
       `## Nodes (${result.nodes.length})`,
-      '| id | idType | DataCite | depth | hydrated | year | type | repository | citations | versions | title |',
-      '|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|',
+      '| id | idType | DataCite | depth | hydrated | year | type | repository | version | citations | versions | title |',
+      '|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|',
     );
     for (const n of result.nodes) {
       const cells = [
@@ -716,6 +747,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
         n.publicationYear === undefined ? 'Not available' : String(n.publicationYear),
         n.resourceTypeGeneral ?? 'Not available',
         n.repositoryId ?? 'Not available',
+        n.version ?? 'Not available',
         numOrNA(n.citationCount),
         numOrNA(n.versionCount),
         n.title ?? 'Not available',

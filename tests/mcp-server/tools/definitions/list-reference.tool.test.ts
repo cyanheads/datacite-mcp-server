@@ -37,7 +37,7 @@ const COUNTS: Partial<Record<ReferenceTopic, number>> = {
   fields_of_science: 48,
   citation_locales: 61,
   sort_orders: 7,
-  identifier_formats: 8,
+  identifier_formats: 9,
 };
 
 describe('datacite_list_reference', () => {
@@ -150,6 +150,64 @@ describe('datacite_list_reference', () => {
       expect(text).toContain(`| ${cells.map((cell) => tableCell(cell ?? '')).join(' | ')} |`);
     }
     expect(text).toContain('| DOI | 10.5061/dryad.234 |');
+    const igsn = byValue.get('IGSN');
+    expect(igsn).toBeDefined();
+    expect(igsn?.description).toContain('doi:*/<igsn>');
+    expect(igsn?.description).toContain('doi:*/ieuhm0001');
+    expect(markdownText(text)).toContain('doi:*/ieuhm0001');
+  });
+
+  it('documents the MLA citation style aliases on citation_styles on both surfaces', async () => {
+    const result = await run('citation_styles');
+    const { entries, notes } = output(result);
+    const mla = entries.find((entry) => entry.value === 'modern-language-association');
+    expect(mla?.description).toContain('mla');
+    expect(mla?.description).toContain('Modern Language Association');
+    expect(
+      notes.some((note) => note.includes('mla') && note.includes('modern-language-association')),
+    ).toBe(true);
+    expect(entries.some((entry) => entry.value === 'mla')).toBe(false);
+    const text = markdownText(contentText(result));
+    expect(text).toContain('modern-language-association');
+    expect(text).toContain('Modern Language Association');
+  });
+
+  it('describes Event Data parts-group coverage in relation_types and coverage on both surfaces', async () => {
+    const relResult = await run('relation_types');
+    const relNote =
+      'From Event Data, datacite_trace_relations reads the citations group (Cites, IsCitedBy, References, IsReferencedBy, IsSupplementTo, IsSupplementedBy) by default, and also reads the parts group (HasPart, IsPartOf) when explicitly requested in relation_types.';
+    expect(output(relResult).notes).toContain(relNote);
+    expect(contentText(relResult)).toContain(`- ${flattenInline(relNote)}`);
+
+    const covResult = await run('coverage');
+    const byValue = new Map(output(covResult).entries.map((entry) => [entry.value, entry]));
+    expect(byValue.get('event_data')?.description).toContain(
+      'Event Data (2026 scope) carries citation and reference links — mostly harvested from Crossref — plus parts, versions, and usage; relation tracing reads citation links by default, plus part links (HasPart, IsPartOf) when requested in relation_types.',
+    );
+    expect(byValue.get('relation_absence')?.description).toBe(
+      'Relations exist only where depositors asserted them or an Event Data link was harvested; an absent edge or a zero count is not evidence that none exists.',
+    );
+    expect(markdownText(contentText(covResult))).toContain(
+      'plus part links (HasPart, IsPartOf) when requested in relation_types.',
+    );
+    expect(markdownText(contentText(covResult))).toContain('or an Event Data link was harvested');
+  });
+
+  it('lists identifiers.identifier and the relatedIdentifiers flat-index caveat in query_syntax on both surfaces', async () => {
+    const result = await run('query_syntax');
+    const byValue = new Map(output(result).entries.map((entry) => [entry.value, entry]));
+    const altId = byValue.get('identifiers.identifier');
+    expect(altId?.description).toContain('10273/IEUHM0001');
+    const relId = byValue.get('relatedIdentifiers.relatedIdentifier');
+    const relType = byValue.get('relatedIdentifiers.relationType');
+    expect(relId?.description).toContain('relatedIdentifiers');
+    expect(relId?.description).toContain('relatedItems');
+    expect(relType?.description).toContain('relatedIdentifiers');
+    expect(relType?.description).toContain('relatedItems');
+    const text = markdownText(contentText(result));
+    expect(text).toContain('identifiers.identifier');
+    expect(text).toContain('10273/IEUHM0001');
+    expect(text).toContain('relatedIdentifiers and relatedItems are indexed as flat lists');
   });
 
   it('tells query writers to leave / bare, since DataCite escapes it and a pre-escaped \\/ fails', async () => {

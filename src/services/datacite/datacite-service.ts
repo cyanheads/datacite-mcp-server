@@ -51,7 +51,8 @@ const COOLDOWN: CooldownPolicy = { baseMs: 30_000, maxMs: 300_000 };
 const SEARCH_FIELDS =
   'doi,titles,creators,publicationYear,types,publisher,version,rightsList,descriptions,url,citationCount,viewCount,downloadCount,versionCount,created,client';
 /** `fields[dois]` for a relation-graph node. */
-export const NODE_FIELDS = 'doi,titles,types,publicationYear,citationCount,versionCount,client';
+export const NODE_FIELDS =
+  'doi,titles,types,publicationYear,version,citationCount,versionCount,client';
 /** Node fields plus the record's own relation assertions. */
 export const NODE_WITH_RELATIONS_FIELDS = `${NODE_FIELDS},relatedIdentifiers,relatedItems`;
 /** Node fields plus both assertion lists a reverse match is verified against. */
@@ -97,13 +98,11 @@ export interface Hydration {
 /** Filters `/dois` takes as named parameters. */
 export interface WorkSearchFilters {
   affiliationCountry?: string;
-  affiliationId?: string;
   clientIds?: string[];
   fundedBy?: string;
   includeFunderChildOrganizations?: boolean;
   licenses?: string[];
   minCitations?: number;
-  providerIds?: string[];
   resourceTypeIds?: string[];
 }
 
@@ -211,8 +210,6 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>): string
     ['query', request.query],
     ['resource-type-id', joined(filters.resourceTypeIds)],
     ['client-id', joined(filters.clientIds)],
-    ['provider-id', joined(filters.providerIds)],
-    ['affiliation-id', filters.affiliationId],
     ['affiliation-country', filters.affiliationCountry],
     ['funded-by', filters.fundedBy],
     [
