@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.5](changelog/0.2.x/0.2.5.md) — 2026-12-10
+
+Find more DataCite works with exact identifier and geographic filters, and retrieve deposited venue and withdrawal metadata.
+
 ## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-12-05
 
 Expand DataCite unknown-value codes, AND affiliation and provider search filters, resolve MLA citation aliases, read Event Data part links, and add opt-in usage reports.
