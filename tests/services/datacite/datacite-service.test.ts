@@ -206,7 +206,7 @@ describe('query parse errors', () => {
 });
 
 describe('/dois requests', () => {
-  it('pins affiliation=true and publisher=true on every /dois call', async () => {
+  it('requests structured publishers on every /dois call and structured affiliations outside search', async () => {
     const { http, svc } = build([{ match: dataCite('/dois'), respond: json(emptyDoiList()) }]);
     const ctx = createMockContext();
     await svc.searchWorks({ ...SEARCH, query: '*', callerQuery: false }, ctx);
@@ -216,8 +216,13 @@ describe('/dois requests', () => {
     await svc.hydrate(['10.5061/dryad.234', '10.5061/a,b'], NODE_FIELDS, ctx);
     const urls = requestUrls(http);
     expect(urls).toHaveLength(6);
-    for (const url of urls) {
+    const [search, ...recordUrls] = urls;
+    expect(search?.searchParams.has('affiliation')).toBe(false);
+    expect(search?.searchParams.get('fields[dois]')?.split(',')).toContain('dates');
+    for (const url of recordUrls) {
       expect(url.searchParams.get('affiliation')).toBe('true');
+    }
+    for (const url of urls) {
       expect(url.searchParams.get('publisher')).toBe('true');
     }
   });

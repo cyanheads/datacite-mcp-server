@@ -83,6 +83,7 @@ import {
   repositoryIdString,
 } from './_schemas.js';
 import { blockquote, flattenInline, num, numOrNA, orNA, tableCell, urlLink } from './_text.js';
+import { withdrawalLine, withdrawalSchema } from './_withdrawal.js';
 
 /** Page numbers reach only this many matches upstream. */
 const PAGE_CEILING = 10_000;
@@ -242,7 +243,7 @@ function workUrlShares(
 export const searchWorksTool = tool('datacite_search_works', {
   title: 'Search DataCite works',
   description:
-    'Search DataCite DOI metadata for datasets, software, samples, workflows, and other research outputs. Combine plain words (`text`) or OpenSearch query syntax (`query`) with filters for resource type, creator (ORCID iD or name), affiliation (ROR ID or name), affiliation country, funder (ROR ID, Crossref Funder ID, or name), subject, field of science, repository, provider, license, language, geographic place name or bounding box, publication-year range, and minimum citation count. Returns the total match count and compact rows — DOI, title, first creators, year, type, repository, licenses, citation/view/download counts, and, with a bounding box, whether the work lies in it — plus optional top facet counts. The total counts DOIs, so a versioned work counts once per DOI — its concept DOI and each version DOI, as Zenodo registers them; set version_scope to series to count each version series once, or releases to count only the versions. Page numbers reach the first 10,000 ranked matches; pass cursor "*" to walk any result set in full, in registration order.',
+    'Search DataCite DOI metadata for datasets, software, samples, workflows, and other research outputs. Combine plain words (`text`) or OpenSearch query syntax (`query`) with filters for resource type, creator (ORCID iD or name), affiliation (ROR ID or name), affiliation country, funder (ROR ID, Crossref Funder ID, or name), subject, field of science, repository, provider, license, language, geographic place name or bounding box, publication-year range, and minimum citation count. Returns the total match count and compact rows — DOI, title, first creators, year, type, repository, licenses, citation/view/download counts, any deposited withdrawal marker, and, with a bounding box, whether the work lies in it — plus optional top facet counts. The total counts DOIs, so a versioned work counts once per DOI — its concept DOI and each version DOI, as Zenodo registers them; set version_scope to series to count each version series once, or releases to count only the versions. Page numbers reach the first 10,000 ranked matches; pass cursor "*" to walk any result set in full, in registration order.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -414,7 +415,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       })
       .optional()
       .describe(
-        "A bounding box, all four sides in decimal degrees: matches works that deposit a point inside it, a box intersecting it, or a polygon vertex inside it. DataCite pools each work's coordinates, so a latitude and a longitude from two different deposited locations can match together; every row then carries inBbox, false for such a work. Reaches deposited coordinates only; place matches place names. All sides blank is unset.",
+        "A bounding box, all four sides in decimal degrees: matches works that deposit a point inside it, a box intersecting it, or a polygon vertex inside it. Reversed deposited longitude bounds entirely east or entirely west of zero can be missed. DataCite pools each work's coordinates, so values from different locations can match together; every row carries inBbox, false for such a work. Reaches deposited coordinates only; place matches place names. All sides blank is unset.",
       ),
     published_from: blankAsUnset(z.number().int().min(1000).max(2100).optional()).describe(
       'Earliest publication year (inclusive). Alone, the range is open-ended.',
@@ -482,6 +483,7 @@ export const searchWorksTool = tool('datacite_search_works', {
                 'First five creator names, as plain text: formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
               ),
             creatorCount: z.number().describe('Total creators.'),
+            withdrawal: withdrawalSchema,
             publicationYear: z.number().optional().describe('Publication year.'),
             resourceTypeGeneral: z
               .string()
@@ -659,8 +661,10 @@ export const searchWorksTool = tool('datacite_search_works', {
     const clauses: string[] = [];
     const filters: WorkSearchFilters = {};
     const applied: AppliedFilters = {};
+    const legacyClauses = new Map<number, { filter: keyof AppliedFilters; clause: string }>();
     /** Adds a query clause and echoes it as the filter's applied value. */
-    const addClause = (filter: keyof AppliedFilters, clause: string) => {
+    const addClause = (filter: keyof AppliedFilters, clause: string, legacy?: string) => {
+      if (legacy !== undefined) legacyClauses.set(clauses.length, { filter, clause: legacy });
       clauses.push(clause);
       applied[filter] = clause;
     };
@@ -688,7 +692,7 @@ export const searchWorksTool = tool('datacite_search_works', {
             expected('creator', 'a valid ORCID iD such as 0000-0002-1825-0097, or a creator name'),
           );
         }
-        addClause('creator', orcidClause(orcid));
+        addClause('creator', orcidClause(orcid), orcidClause(orcid, true));
       } else {
         if (!/[\p{L}\p{N}]/u.test(input.creator)) {
           throw ctx.fail(
@@ -715,7 +719,7 @@ export const searchWorksTool = tool('datacite_search_works', {
             ),
           );
         }
-        addClause('affiliation', affiliationRorClause(ror));
+        addClause('affiliation', affiliationRorClause(ror), affiliationRorClause(ror, true));
       } else {
         addClause('affiliation', affiliationNameClause(singleLine(input.affiliation)));
       }
@@ -803,7 +807,7 @@ export const searchWorksTool = tool('datacite_search_works', {
             },
           );
         } else {
-          addClause('funder', funderIdClause(funderId));
+          addClause('funder', funderIdClause(funderId), funderIdClause(funderId, true));
           notices.push(
             continuing
               ? 'This cursor walk retains literal Crossref Funder ID matching; works deposited with a ROR may be omitted.'
@@ -876,7 +880,7 @@ export const searchWorksTool = tool('datacite_search_works', {
 
     // A value of line-break characters alone survives the schema's trim but is blank here.
     const placeValue = input.place && singleLine(input.place);
-    let place = placeValue ? placeClause(placeValue) : undefined;
+    const place = placeValue ? placeClause(placeValue) : undefined;
     /** The place clause's position, should the request length send it exact below. */
     const placeAt = clauses.length;
     if (place) addClause('place', place.clause);
@@ -898,7 +902,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         );
       }
       bbox = { west, south, east, north };
-      addClause('bbox', bboxClause(bbox));
+      addClause('bbox', bboxClause(bbox), bboxClause(bbox, true));
     } else if (
       west !== undefined ||
       south !== undefined ||
@@ -966,55 +970,92 @@ export const searchWorksTool = tool('datacite_search_works', {
       );
     }
 
-    // Case forms multiply a place's length in the URL; past DataCite's limit, match it exactly.
-    if (
-      placeValue &&
-      place?.match === 'substring' &&
-      !worksSearchFits(composeQuery(clauses), filters, bbox !== undefined)
-    ) {
-      place = { clause: exactPlaceClause(placeValue), match: 'exact' };
-      clauses[placeAt] = place.clause;
-      applied.place = place.clause;
-    }
-    if (place?.match === 'exact') notices.push(PLACE_EXACT_NOTICE);
-
-    const effectiveQuery = composeQuery(clauses);
-    const fingerprint = stableHash(JSON.stringify({ q: effectiveQuery, f: filters }));
-    let cursorToken: string | undefined;
-    let cursorFloor: number | undefined;
-    let deliveredBefore = 0;
-    if (envelope) {
-      if (envelope.q !== fingerprint || (envelope.f && !funderIdentity)) throw cursorMismatch();
-      cursorToken = envelope.t;
-      cursorFloor = envelope.c;
-      deliveredBefore = envelope.n;
-    }
-
     const sortApplied: SortOrder = cursorMode
       ? 'oldest'
       : (input.sort ?? (query || text ? 'relevance' : 'newest'));
-    ctx.enrich.echo(effectiveQuery);
-    ctx.enrich({ sortApplied, appliedFilters: applied });
-
-    const request: WorkSearchRequest = {
-      query: effectiveQuery,
+    const requestFields: Omit<WorkSearchRequest, 'query'> = {
       callerQuery: query !== undefined,
       filters,
-      page: cursorMode ? { cursor: cursorToken ?? '1' } : { number: page },
+      page: cursorMode ? { cursor: envelope?.t ?? '1' } : { number: page },
       size: limit,
       sort: SORT_ORDERS[sortApplied],
       facets: input.include_facets,
       withGeoLocations: bbox !== undefined,
     };
-    // The exact URL this request sends: after the place fallback, with this page's own cursor token.
-    const urlBytes = worksSearchUrlLength(request);
+
+    /** Compose each revision with the place sizing rule in effect when it issued a cursor. */
+    const buildSearch = (legacy: boolean) => {
+      const queryClauses = [...clauses];
+      const appliedFilters = { ...applied };
+      if (legacy) {
+        for (const [index, { filter, clause }] of legacyClauses) {
+          queryClauses[index] = clause;
+          appliedFilters[filter] = clause;
+        }
+      }
+      let q = composeQuery(queryClauses);
+      let placeExact = place?.match === 'exact';
+      if (
+        placeValue &&
+        place?.match === 'substring' &&
+        !worksSearchFits(q, filters, requestFields.withGeoLocations, legacy)
+      ) {
+        placeExact = true;
+        const clause = exactPlaceClause(placeValue);
+        queryClauses[placeAt] = clause;
+        appliedFilters.place = clause;
+        q = composeQuery(queryClauses);
+      }
+      const request: WorkSearchRequest = { ...requestFields, query: q };
+      return {
+        request,
+        queryClauses,
+        appliedFilters,
+        placeExact,
+        fingerprint: stableHash(JSON.stringify({ q, f: filters })),
+        urlBytes: worksSearchUrlLength(request),
+      };
+    };
+
+    const current = buildSearch(false);
+    let selected = current;
+    const checkPrevious = envelope
+      ? envelope.q !== current.fingerprint
+      : current.urlBytes > MAX_URL_CHARS ||
+        (cursorMode &&
+          legacyClauses.size > 0 &&
+          !worksSearchFits(current.request.query, filters, requestFields.withGeoLocations));
+    if (checkPrevious) {
+      const previous = buildSearch(true);
+      if (envelope ? envelope.q === previous.fingerprint : previous.urlBytes <= MAX_URL_CHARS) {
+        selected = previous;
+        if (legacyClauses.size) {
+          const names = [...legacyClauses.values()].map(({ filter }) => filter).join(', ');
+          notices.push(
+            envelope
+              ? `This cursor walk retains the previous query for ${names}; some matches may be omitted. To use expanded filters, start a new walk with cursor "*" and shorten the search if it still uses the previous filters.`
+              : `The expanded query for ${names} leaves too little room within DataCite's URL limit. This search uses the previous filters, which can omit matches. Shorten the search to use expanded matching.`,
+          );
+        }
+      }
+    }
+    const { request, fingerprint, urlBytes, queryClauses, appliedFilters, placeExact } = selected;
+    if (envelope && (envelope.q !== fingerprint || (envelope.f && !funderIdentity))) {
+      throw cursorMismatch();
+    }
+    if (placeExact) notices.push(PLACE_EXACT_NOTICE);
+    const effectiveQuery = request.query;
+    const cursorFloor = envelope?.c;
+    const deliveredBefore = envelope?.n ?? 0;
+    ctx.enrich.echo(effectiveQuery);
+    ctx.enrich({ sortApplied, appliedFilters });
     if (urlBytes > MAX_URL_CHARS) {
       const echoed = {
         ...(query !== undefined && { query: `(${query})` }),
         ...(text !== undefined && { text: `(${text})` }),
-        ...applied,
+        ...appliedFilters,
       };
-      const shares = workUrlShares(request, clauses, echoed);
+      const shares = workUrlShares(request, queryClauses, echoed);
       const { message, data } = requestTooLong('search', urlBytes, shares);
       throw continuing
         ? ctx.fail(
@@ -1102,7 +1143,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         );
       }
       if (filters.licenses) notices.push(licensesZeroHitNotice(filters.licenses));
-      if (filters.clientIds || applied.provider_ids) {
+      if (filters.clientIds || appliedFilters.provider_ids) {
         notices.push('Confirm the repository or provider ids with datacite_search_repositories.');
       }
       if (creatorIsName) {
@@ -1115,17 +1156,17 @@ export const searchWorksTool = tool('datacite_search_works', {
           "Funder-name matching needs every token in one funding reference; try one distinctive word of the name, or the funder's ROR ID or Crossref Funder ID.",
         );
       }
-      if (place?.match === 'substring') {
+      if (place && !placeExact) {
         notices.push(
           'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized; give a name with other mixed capitalization as deposited, or try one word of it.',
         );
       }
       if (bbox) {
         notices.push(
-          'bbox matches only works that deposit coordinates (a point, box, or polygon); place reaches works that name a place without them.',
+          'bbox matches only works that deposit coordinates (a point, box, or polygon). Reversed deposited longitude bounds entirely east or entirely west of zero can be missed. place reaches works that name a place without coordinates.',
         );
       }
-      if (Object.keys(applied).length >= 3) {
+      if (Object.keys(appliedFilters).length >= 3) {
         notices.push(
           'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
         );
@@ -1185,6 +1226,7 @@ export const searchWorksTool = tool('datacite_search_works', {
           `- **In bbox:** ${w.inBbox ? 'yes, one of its own deposited locations lies in or intersects the box' : 'no, matched only by pairing coordinates from different deposited locations or polygon vertices'}`,
         );
       }
+      if (w.withdrawal) lines.push(`- ${withdrawalLine(w.withdrawal)}`);
       if (w.descriptionSnippet) lines.push('', blockquote(w.descriptionSnippet));
       lines.push('');
     }

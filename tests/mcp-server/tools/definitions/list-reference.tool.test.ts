@@ -253,7 +253,17 @@ describe('datacite_list_reference', () => {
     });
   });
 
-  it.each(['glossary', '', 'Resource Types'])(
+  it.each(['Resource Types', 'resource-types', 'RESOURCE_TYPES'])(
+    'returns the canonical vocabulary for %j',
+    async (topic) => {
+      const result = await runToolContract(listReferenceTool, { topic });
+      expect(output(result).topic).toBe('resource_types');
+      expect(contentText(result)).toContain('**Topic:** resource_types');
+      expect(result).toEqual(await run('resource_types'));
+    },
+  );
+
+  it.each(['glossary', '', 'Resource Lists'])(
     'rejects the unknown topic %j at the schema',
     async (topic) => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');

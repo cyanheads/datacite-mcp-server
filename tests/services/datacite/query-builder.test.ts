@@ -104,18 +104,18 @@ describe('phrases and clauses', () => {
     );
   });
 
-  it('matches both stored forms of an ORCID iD and of a Crossref Funder ID', () => {
+  it('matches the exact deposited forms of an ORCID iD and of a Crossref Funder ID', () => {
     expect(orcidClause('0000-0002-1825-0097')).toBe(
-      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097")',
+      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097" OR "0000000218250097" OR "0000-000218250097" OR "00000002-18250097" OR "000000021825-0097" OR "0000-0002-18250097" OR "0000-00021825-0097" OR "00000002-1825-0097" OR "https://orcid.org/0000000218250097" OR "http://orcid.org/0000-0002-1825-0097" OR "http://orcid.org/0000000218250097" OR "http://www.orcid.org/0000-0002-1825-0097" OR "https://www.orcid.org/0000-0002-1825-0097" OR "orcid.org/0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097/" OR "https://ORCID.org/0000-0002-1825-0097" OR "HTTPS://orcid.org/0000000218250097")',
     );
     expect(funderIdClause('10.13039/100000001')).toBe(
-      'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001")',
+      'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001" OR "http://doi.org/10.13039/100000001" OR "https://dx.doi.org/10.13039/100000001" OR "http://dx.doi.org/10.13039/100000001")',
     );
   });
 
-  it('matches both stored forms of a ROR ID on creators and contributors', () => {
+  it('matches exact ROR spellings on creators and contributors', () => {
     expect(affiliationRorClause('00ysfqy60')).toBe(
-      '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))',
+      '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60" OR "http://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60" OR "http://ror.org/00ysfqy60"))',
     );
   });
 
@@ -401,11 +401,14 @@ describe('bboxClause', () => {
   const addedBytes = (clause: string) =>
     new URLSearchParams([['query', `x AND ${clause}`]]).toString().length -
     new URLSearchParams([['query', 'x']]).toString().length;
+  const wrappedGuard =
+    'geoLocations.geoLocationBox.westBoundLongitude:[0 TO 180] AND geoLocations.geoLocationBox.eastBoundLongitude:[-180 TO 0] AND (geoLocations.geoLocationBox.westBoundLongitude:{0 TO 180] OR geoLocations.geoLocationBox.eastBoundLongitude:[-180 TO 0})';
 
   it('ORs a point inside, a box intersecting, and a polygon vertex inside, with negative bounds bare', () => {
     expect(bboxClause(COLORADO)).toBe(
       '((geoLocations.geoLocationPoint.pointLatitude:[31 TO 43.5] AND geoLocations.geoLocationPoint.pointLongitude:[-115.5 TO -105.5])' +
-        ' OR (geoLocations.geoLocationBox.westBoundLongitude:[* TO -105.5] AND geoLocations.geoLocationBox.eastBoundLongitude:[-115.5 TO *]' +
+        ' OR (((geoLocations.geoLocationBox.westBoundLongitude:[* TO -105.5] AND geoLocations.geoLocationBox.eastBoundLongitude:[-115.5 TO *])' +
+        ` OR (${wrappedGuard} AND (geoLocations.geoLocationBox.westBoundLongitude:[* TO -105.5] OR geoLocations.geoLocationBox.eastBoundLongitude:[-115.5 TO *])))` +
         ' AND geoLocations.geoLocationBox.southBoundLatitude:[* TO 43.5] AND geoLocations.geoLocationBox.northBoundLatitude:[31 TO *])' +
         ' OR (geoLocations.geoLocationPolygon.polygonPoint.pointLatitude:[31 TO 43.5] AND geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[-115.5 TO -105.5]))',
     );
@@ -415,7 +418,8 @@ describe('bboxClause', () => {
   it('splits point and vertex longitudes at ±180 and lets a box reach either half when west lies east of east', () => {
     expect(bboxClause({ west: 175, south: -20, east: -175, north: -15 })).toBe(
       '((geoLocations.geoLocationPoint.pointLatitude:[-20 TO -15] AND (geoLocations.geoLocationPoint.pointLongitude:[175 TO 180] OR geoLocations.geoLocationPoint.pointLongitude:[-180 TO -175]))' +
-        ' OR ((geoLocations.geoLocationBox.eastBoundLongitude:[175 TO *] OR geoLocations.geoLocationBox.westBoundLongitude:[* TO -175])' +
+        ' OR ((((geoLocations.geoLocationBox.eastBoundLongitude:[175 TO *] OR geoLocations.geoLocationBox.westBoundLongitude:[* TO -175]))' +
+        ` OR (${wrappedGuard}))` +
         ' AND geoLocations.geoLocationBox.southBoundLatitude:[* TO -15] AND geoLocations.geoLocationBox.northBoundLatitude:[-20 TO *])' +
         ' OR (geoLocations.geoLocationPolygon.polygonPoint.pointLatitude:[-20 TO -15] AND (geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[175 TO 180] OR geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[-180 TO -175])))',
     );
@@ -425,7 +429,8 @@ describe('bboxClause', () => {
     // west equal to east is one meridian, not a box crossing ±180: the deposited-box ranges are ANDed.
     expect(bboxClause({ west: 8, south: 46.5, east: 8, north: 46.5 })).toBe(
       '((geoLocations.geoLocationPoint.pointLatitude:[46.5 TO 46.5] AND geoLocations.geoLocationPoint.pointLongitude:[8 TO 8])' +
-        ' OR (geoLocations.geoLocationBox.westBoundLongitude:[* TO 8] AND geoLocations.geoLocationBox.eastBoundLongitude:[8 TO *]' +
+        ' OR (((geoLocations.geoLocationBox.westBoundLongitude:[* TO 8] AND geoLocations.geoLocationBox.eastBoundLongitude:[8 TO *])' +
+        ` OR (${wrappedGuard} AND (geoLocations.geoLocationBox.westBoundLongitude:[* TO 8] OR geoLocations.geoLocationBox.eastBoundLongitude:[8 TO *])))` +
         ' AND geoLocations.geoLocationBox.southBoundLatitude:[* TO 46.5] AND geoLocations.geoLocationBox.northBoundLatitude:[46.5 TO *])' +
         ' OR (geoLocations.geoLocationPolygon.polygonPoint.pointLatitude:[46.5 TO 46.5] AND geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[8 TO 8]))',
     );
@@ -439,18 +444,18 @@ describe('bboxClause', () => {
   });
 
   it.each([
-    ['the Colorado box', COLORADO, 612],
+    ['the Colorado box', COLORADO, 1055],
     [
       'six-decimal coordinates',
       { west: -179.123456, south: -89.123456, east: -178.123456, north: -88.123456 },
-      684,
+      1137,
     ],
     [
       'six-decimal coordinates across the antimeridian',
       { west: 179.123456, south: -89.123456, east: -179.123456, north: -88.123456 },
-      849,
+      1145,
     ],
-  ])('adds %s to the URL as %i bytes', (_name, bbox, bytes) => {
+  ])('adds %s to the URL', (_name, bbox, bytes) => {
     expect(addedBytes(bboxClause(bbox))).toBe(bytes);
   });
 });

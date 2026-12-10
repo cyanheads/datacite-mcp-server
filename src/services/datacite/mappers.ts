@@ -11,7 +11,9 @@ import { htmlToText } from './html-text.js';
 import { doiUrl, normalizeOrcid, normalizeRor } from './normalize.js';
 import type {
   RawClientResource,
+  RawContainer,
   RawCreator,
+  RawDate,
   RawDoiAttributes,
   RawDoiResource,
   RawGeoLocation,
@@ -179,8 +181,51 @@ const publisherText = (publisher: RawPublisher | string | null | undefined): str
 const publisherName = (attributes: RawDoiAttributes): string | undefined =>
   publisherText(attributes.publisher);
 
-const rorFromUri = (value: string | null | undefined): string | undefined =>
-  value ? normalizeRor(value) : undefined;
+/** A missing or generic scheme can identify a registry only through an HTTP(S) URL. */
+const hasGenericUrlScheme = (scheme: string | undefined, identifier: string): boolean =>
+  (scheme === undefined || scheme.toUpperCase() === 'URL') && /^https?:\/\//i.test(identifier);
+
+function depositedRor(
+  value: string | null | undefined,
+  scheme: string | null | undefined,
+): string | undefined {
+  const identifier = text(value);
+  if (!identifier) return;
+  const label = text(scheme);
+  return label?.toUpperCase() === 'ROR' || hasGenericUrlScheme(label, identifier)
+    ? normalizeRor(identifier)
+    : undefined;
+}
+
+/** A deposited withdrawal marker can exist even when no actual dates are supplied. */
+interface Withdrawal {
+  dates: string[];
+}
+
+function mapWithdrawal(dates: RawDate[] | null | undefined): Withdrawal | undefined {
+  let withdrawal: Withdrawal | undefined;
+  for (const raw of dates ?? []) {
+    if (text(raw.dateType) !== 'Withdrawn') continue;
+    withdrawal ??= { dates: [] };
+    const date = text(raw.date);
+    if (date && !unknownValueMarker(date)) withdrawal.dates.push(date);
+  }
+  return withdrawal;
+}
+
+function mapContainer(raw: RawContainer | null | undefined) {
+  const container = {
+    ...opt('type', text(raw?.type)),
+    ...opt('title', plainTextOrUnknown(raw?.title)),
+    ...opt('identifier', text(raw?.identifier)),
+    ...opt('identifierType', text(raw?.identifierType)),
+    ...opt('volume', text(raw?.volume)),
+    ...opt('issue', text(raw?.issue)),
+    ...opt('firstPage', text(raw?.firstPage)),
+    ...opt('lastPage', text(raw?.lastPage)),
+  };
+  return Object.keys(container).length > 0 ? container : undefined;
+}
 
 const clientProvider = (client: RawClientResource | undefined): string | undefined =>
   client?.relationships?.provider?.data?.id;
@@ -212,6 +257,7 @@ export interface WorkRow {
   version?: string;
   versionCount?: number;
   viewCount?: number;
+  withdrawal?: Withdrawal;
 }
 
 const SNIPPET_LENGTH = 300;
@@ -267,6 +313,7 @@ export function mapWorkRow(
     ...opt('created', text(a.created)),
     ...opt('landingUrl', text(a.url)),
     ...opt('descriptionSnippet', snippet),
+    ...opt('withdrawal', mapWithdrawal(a.dates)),
     ...(bbox && {
       inBbox: (a.geoLocations ?? []).some((raw) => {
         const location = mapGeoLocation(raw, ignoreMalformedPolygon);
@@ -294,22 +341,24 @@ function mapPerson(raw: RawCreator, withRole: boolean): Person | undefined {
   const { name, givenName, familyName } = resolvePersonNames(raw);
   if (!name) return;
   let orcid: string | undefined;
+  let inferredOrcid: string | undefined;
   const otherIdentifiers: Person['otherIdentifiers'] = [];
   for (const id of raw.nameIdentifiers ?? []) {
     const identifier = text(id.nameIdentifier);
     if (!identifier) continue;
     const scheme = text(id.nameIdentifierScheme);
     const normalized = scheme?.toUpperCase() === 'ORCID' ? normalizeOrcid(identifier) : undefined;
-    if (normalized && !orcid) orcid = normalized;
-    else otherIdentifiers.push({ identifier, ...opt('scheme', scheme) });
+    if (normalized && !orcid) {
+      orcid = normalized;
+      continue;
+    }
+    if (hasGenericUrlScheme(scheme, identifier)) inferredOrcid ??= normalizeOrcid(identifier);
+    otherIdentifiers.push({ identifier, ...opt('scheme', scheme) });
   }
   const affiliations = (raw.affiliation ?? []).flatMap((aff) => {
     const affName = plainText(aff.name);
     if (!affName) return [];
-    const rorId =
-      text(aff.affiliationIdentifierScheme)?.toUpperCase() === 'ROR'
-        ? rorFromUri(aff.affiliationIdentifier)
-        : undefined;
+    const rorId = depositedRor(aff.affiliationIdentifier, aff.affiliationIdentifierScheme);
     return [{ name: affName, ...opt('rorId', rorId) }];
   });
   return {
@@ -318,7 +367,7 @@ function mapPerson(raw: RawCreator, withRole: boolean): Person | undefined {
     ...opt('givenName', givenName),
     ...opt('familyName', familyName),
     ...(withRole ? opt('contributorType', text(raw.contributorType)) : {}),
-    ...opt('orcid', orcid),
+    ...opt('orcid', orcid ?? inferredOrcid),
     otherIdentifiers,
     affiliations,
   };
@@ -495,10 +544,8 @@ export function mapWork(
 
   const contentUrls = texts(Array.isArray(a.contentUrl) ? a.contentUrl : [a.contentUrl]);
   const publisherRor =
-    typeof a.publisher === 'object' &&
-    a.publisher &&
-    text(a.publisher.publisherIdentifierScheme)?.toUpperCase() === 'ROR'
-      ? rorFromUri(a.publisher.publisherIdentifier)
+    typeof a.publisher === 'object' && a.publisher
+      ? depositedRor(a.publisher.publisherIdentifier, a.publisher.publisherIdentifierScheme)
       : undefined;
   const publisher = publisherName(a);
   const clientId = record.relationships?.client?.data?.id;
@@ -522,6 +569,8 @@ export function mapWork(
       (a.contributors ?? []).flatMap((c) => mapPerson(c, true) ?? []),
     ),
     ...(publisher && { publisher: { name: publisher, ...opt('rorId', publisherRor) } }),
+    ...opt('container', mapContainer(a.container)),
+    ...opt('withdrawal', mapWithdrawal(a.dates)),
     ...opt('publicationYear', publicationYear(a)),
     ...opt('resourceTypeGeneral', text(a.types?.resourceTypeGeneral)),
     ...opt('resourceType', text(a.types?.resourceType)),

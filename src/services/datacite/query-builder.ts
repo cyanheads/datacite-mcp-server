@@ -159,17 +159,50 @@ export function placeClause(place: string): { clause: string; match: 'substring'
   return { clause: `geoLocations.geoLocationPlace:(${terms.join(' OR ')})`, match: 'substring' };
 }
 
-/** Both stored forms of an ORCID iD, bare and as an orcid.org URL. */
-export const orcidClause = (orcid: string): string =>
-  anyPhrase('creators.nameIdentifiers.nameIdentifier', [orcid, `https://orcid.org/${orcid}`]);
+/** The v0.2.4 terms are kept for cursors whose fingerprint pins that query. */
+export function orcidClause(orcid: string, legacy = false): string {
+  const forms = [orcid, `https://orcid.org/${orcid}`];
+  if (!legacy) {
+    const compact = orcid.replaceAll('-', '');
+    const first = compact.slice(0, 4);
+    const second = compact.slice(4, 8);
+    const third = compact.slice(8, 12);
+    const fourth = compact.slice(12);
+    forms.push(
+      compact,
+      // Deposits omit individual separators as well as all three.
+      `${first}-${second}${third}${fourth}`,
+      `${first}${second}-${third}${fourth}`,
+      `${first}${second}${third}-${fourth}`,
+      `${first}-${second}-${third}${fourth}`,
+      `${first}-${second}${third}-${fourth}`,
+      `${first}${second}-${third}-${fourth}`,
+      `https://orcid.org/${compact}`,
+      `http://orcid.org/${orcid}`,
+      `http://orcid.org/${compact}`,
+      `http://www.orcid.org/${orcid}`,
+      `https://www.orcid.org/${orcid}`,
+      `orcid.org/${orcid}`,
+      `https://orcid.org/${orcid}/`,
+      `https://ORCID.org/${orcid}`,
+      `HTTPS://orcid.org/${compact}`,
+    );
+    if (orcid.endsWith('X')) forms.push(...forms.map((form) => form.replace('X', 'x')));
+  }
+  return anyPhrase('creators.nameIdentifiers.nameIdentifier', forms);
+}
 
-/** Both stored forms of a Crossref Funder ID, bare and as a doi.org URL. */
-export const funderIdClause = (funderId: string): string =>
-  anyPhrase('fundingReferences.funderIdentifier', [funderId, `https://doi.org/${funderId}`]);
+/** Exact deposited Crossref Funder ID spellings, including legacy DOI resolver URLs. */
+export const funderIdClause = (funderId: string, legacy = false): string =>
+  anyPhrase(
+    'fundingReferences.funderIdentifier',
+    legacy ? doiForms(funderId).slice(0, 2) : doiForms(funderId),
+  );
 
-/** Both stored forms of a ROR ID, bare and as a ror.org URL, on creators and contributors. */
-export const affiliationRorClause = (ror: string): string => {
+/** Exact deposited ROR spellings on creators and contributors. */
+export const affiliationRorClause = (ror: string, legacy = false): string => {
   const forms = [ror, `https://ror.org/${ror}`];
+  if (!legacy) forms.push(`http://ror.org/${ror}`);
   return `(${anyPhrase('creators.affiliation.affiliationIdentifier', forms)} OR ${anyPhrase('contributors.affiliation.affiliationIdentifier', forms)})`;
 };
 
@@ -202,7 +235,7 @@ const VERTEX_PATH = 'geoLocations.geoLocationPolygon.polygonPoint';
  * array, so each range can match a different location; `locationInBbox` checks
  * a row's own locations.
  */
-export function bboxClause(bbox: Bbox): string {
+export function bboxClause(bbox: Bbox, legacy = false): string {
   const { west, south, east, north } = bbox;
   const longitude = (field: string) => {
     const ranges = bboxHalves(bbox).map((half) => `${field}:[${half.west} TO ${half.east}]`);
@@ -210,10 +243,18 @@ export function bboxClause(bbox: Bbox): string {
   };
   const vertexIn = (path: string) =>
     `(${path}.pointLatitude:[${south} TO ${north}] AND ${longitude(`${path}.pointLongitude`)})`;
-  const boxLongitude =
-    west <= east
-      ? `${BOX_PATH}.westBoundLongitude:[* TO ${east}] AND ${BOX_PATH}.eastBoundLongitude:[${west} TO *]`
-      : `(${BOX_PATH}.eastBoundLongitude:[${west} TO *] OR ${BOX_PATH}.westBoundLongitude:[* TO ${east}])`;
+  const westField = `${BOX_PATH}.westBoundLongitude`;
+  const eastField = `${BOX_PATH}.eastBoundLongitude`;
+  const westOverlap = `${westField}:[* TO ${east}]`;
+  const eastOverlap = `${eastField}:[${west} TO *]`;
+  const ordinary =
+    west <= east ? `${westOverlap} AND ${eastOverlap}` : `(${eastOverlap} OR ${westOverlap})`;
+  // A deposited box with bounds straddling zero wraps. Exclude W=E=0, a line at Greenwich.
+  const wrapped = `${westField}:[0 TO 180] AND ${eastField}:[-180 TO 0] AND (${westField}:{0 TO 180] OR ${eastField}:[-180 TO 0})`;
+  // Crossing query and deposited boxes always share the dateline; others must reach a half.
+  const wrappedOverlap =
+    west <= east ? `${wrapped} AND (${westOverlap} OR ${eastOverlap})` : wrapped;
+  const boxLongitude = legacy ? ordinary : `((${ordinary}) OR (${wrappedOverlap}))`;
   const box = `(${boxLongitude} AND ${BOX_PATH}.southBoundLatitude:[* TO ${north}] AND ${BOX_PATH}.northBoundLatitude:[${south} TO *])`;
   return `(${vertexIn(POINT_PATH)} OR ${box} OR ${vertexIn(VERTEX_PATH)})`;
 }

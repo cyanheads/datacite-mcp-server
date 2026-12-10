@@ -61,6 +61,229 @@ const DRYAD_234 = {
   respond: fixtureResponse('datacite/works/record-dryad-234.json'),
 };
 
+describe('deposited record metadata', () => {
+  const doi = '10.5555/deposited';
+  const orcidUrl = 'https://orcid.org/0000-0001-7893-4717';
+  const rorUrl = 'https://ror.org/05gzceg21';
+
+  it('keeps explicitly typed identifiers and other identifier entries in their existing places', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          creators: [
+            {
+              name: 'Creator',
+              nameIdentifiers: [
+                { nameIdentifier: orcidUrl, nameIdentifierScheme: 'ORCID' },
+                { nameIdentifier: 'https://example.org/author', nameIdentifierScheme: 'URL' },
+              ],
+              affiliation: [
+                {
+                  name: 'Institution',
+                  affiliationIdentifier: rorUrl,
+                  affiliationIdentifierScheme: 'ROR',
+                },
+              ],
+            },
+          ],
+        }),
+      },
+    ]);
+    const result = await run(doi);
+    expect(output(result).creators).toMatchObject([
+      {
+        orcid: '0000-0001-7893-4717',
+        otherIdentifiers: [{ identifier: 'https://example.org/author', scheme: 'URL' }],
+        affiliations: [{ name: 'Institution', rorId: '05gzceg21' }],
+      },
+    ]);
+    expect(contentText(result)).toContain('ORCID 0000-0001-7893-4717');
+    expect(contentText(result)).toContain('Institution (ROR 05gzceg21)');
+  });
+
+  it('recognizes ambiguous scheme labels on full and nested people and on the publisher', async () => {
+    const person = {
+      name: 'Creator',
+      nameIdentifiers: [{ nameIdentifier: orcidUrl, nameIdentifierScheme: null }],
+      affiliation: [
+        { name: 'Institution', affiliationIdentifier: rorUrl, affiliationIdentifierScheme: 'URL' },
+      ],
+    };
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          creators: [person],
+          contributors: [person],
+          publisher: { name: 'Publisher', publisherIdentifier: rorUrl },
+          relatedItems: [
+            { relationType: 'IsPartOf' },
+            { relationType: 'IsPublishedIn', creators: [person], contributors: [person] },
+          ],
+        }),
+      },
+    ]);
+    const result = await run(doi);
+    const mapped = {
+      orcid: '0000-0001-7893-4717',
+      otherIdentifiers: [{ identifier: orcidUrl }],
+      affiliations: [{ rorId: '05gzceg21' }],
+    };
+    expect(output(result)).toMatchObject({
+      creators: [mapped],
+      contributors: [mapped],
+      publisher: { name: 'Publisher', rorId: '05gzceg21' },
+      relatedItems: [{ relationType: 'IsPartOf' }, { creators: [mapped], contributors: [mapped] }],
+    });
+    expect(contentText(result).split('ORCID 0000-0001-7893-4717')).toHaveLength(5);
+    expect(contentText(result).split('ROR 05gzceg21')).toHaveLength(6);
+  });
+
+  it('returns a partial REST container as its own selectable group beside related items', async () => {
+    const container = { type: 'Series', identifierType: 'EISSN', firstPage: '0:i', lastPage: 'e5' };
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          container,
+          relatedItems: [{ relationType: 'IsPublishedIn', titles: [{ title: 'Related title' }] }],
+        }),
+      },
+    ]);
+    const full = await run(doi);
+    expect(output(full)).toMatchObject({ container, relatedItems: [{ title: 'Related title' }] });
+    expect(contentText(full)).toContain('## Container');
+    const selected = await runToolContract(getWorkTool, { doi, sections: [' Container '] });
+    expect(output(selected)).toMatchObject({ container, sections: ['container'] });
+    expect(output(selected)).not.toHaveProperty('relatedItems');
+    expect(markdownText(contentText(selected))).toContain('0:i');
+    expect(contentText(selected)).toContain('EISSN');
+    const omitted = await runToolContract(getWorkTool, { doi, sections: ['relatedItems'] });
+    expect(output(omitted)).not.toHaveProperty('container');
+    expect(contentText(omitted)).not.toContain('## Container');
+  });
+
+  it('gives explicit person schemes precedence and does not promote ambiguous bare or conflicting IDs', async () => {
+    const explicitOrcid = '0000-0002-1825-0097';
+    const ambiguous = [
+      { nameIdentifier: '0000-0001-7893-4717', nameIdentifierScheme: 'URL' },
+      { nameIdentifier: orcidUrl, nameIdentifierScheme: 'ISNI' },
+      { nameIdentifier: 'https://orcid.org.evil.example/0000-0001-7893-4717' },
+      { nameIdentifier: 'https://orcid.org/0000-0001-7893-4718' },
+    ];
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          creators: [
+            {
+              name: 'Explicit',
+              nameIdentifiers: [
+                { nameIdentifier: orcidUrl, nameIdentifierScheme: ' url ' },
+                { nameIdentifier: explicitOrcid, nameIdentifierScheme: 'ORCID' },
+              ],
+            },
+            {
+              name: 'Ambiguous',
+              nameIdentifiers: ambiguous,
+              affiliation: [
+                { name: 'Bare', affiliationIdentifier: '05gzceg21' },
+                {
+                  name: 'Conflicting',
+                  affiliationIdentifier: rorUrl,
+                  affiliationIdentifierScheme: 'ISNI',
+                },
+                {
+                  name: 'Lookalike',
+                  affiliationIdentifier: 'https://ror.org.evil.example/05gzceg21',
+                },
+              ],
+            },
+          ],
+          publisher: { name: 'Sparse', publisherIdentifier: '05gzceg21' },
+          container: { title: '  ', identifier: null },
+        }),
+      },
+    ]);
+    const result = await run(doi);
+    expect(output(result).creators).toMatchObject([
+      { orcid: explicitOrcid, otherIdentifiers: [{ identifier: orcidUrl, scheme: 'url' }] },
+      { affiliations: [{ name: 'Bare' }, { name: 'Conflicting' }, { name: 'Lookalike' }] },
+    ]);
+    expect(output(result).creators?.[1]).not.toHaveProperty('orcid');
+    expect(output(result).creators?.[1]?.affiliations).toEqual([
+      { name: 'Bare' },
+      { name: 'Conflicting' },
+      { name: 'Lookalike' },
+    ]);
+    expect(
+      output(result).creators?.[1]?.otherIdentifiers.map(({ identifier }) => identifier),
+    ).toEqual(ambiguous.map(({ nameIdentifier }) => nameIdentifier));
+    expect(output(result).publisher).toEqual({ name: 'Sparse' });
+    expect(output(result)).not.toHaveProperty('container');
+    expect(contentText(result)).not.toContain('## Container');
+    expect(contentText(result)).toContain(`ORCID ${explicitOrcid}`);
+    expect(contentText(result)).not.toContain('ROR 05gzceg21');
+  });
+
+  it('preserves a withdrawal marker outside the dates projection and retains all supplied dates', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          dates: [
+            { dateType: 'Withdrawn', date: '2026-12-08T13:52:09+0000' },
+            { dateType: 'Issued', date: '1930' },
+            { dateType: 'Withdrawn', date: '2026-12-08T13:48:22+0000' },
+            { dateType: 'Withdrawn', date: '(:unav)' },
+          ],
+        }),
+      },
+    ]);
+    const selected = await runToolContract(getWorkTool, { doi, sections: ['creators'] });
+    expect(output(selected)).not.toHaveProperty('dates');
+    expect(output(selected)).toMatchObject({
+      withdrawal: { dates: ['2026-12-08T13:52:09+0000', '2026-12-08T13:48:22+0000'] },
+    });
+    const rendered = markdownText(contentText(selected));
+    expect(rendered).toContain('Withdrawn: 2026-12-08T13:52:09+0000; 2026-12-08T13:48:22+0000');
+    expect(output(await run(doi)).dates).toHaveLength(4);
+  });
+
+  it('keeps withdrawal with an unknown date on capped, continued, and past-end item pages', async () => {
+    const relatedItems = Array.from({ length: 26 }, (_, index) => ({
+      relationType: 'IsPartOf',
+      titles: [{ title: `Item ${index}` }],
+    }));
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          dates: [{ dateType: 'Withdrawn', date: '(:unav)' }],
+          relatedItems,
+        }),
+      },
+    ]);
+    const call = (offset: number) =>
+      runToolContract(getWorkTool, { doi, sections: ['container'], list: 'relatedItems', offset });
+    const first = await call(0);
+    expect(output(first).listPage).toMatchObject({ total: 26, nextOffset: 25 });
+    expect(output(first).relatedItems).toHaveLength(25);
+    const second = await call(25);
+    expect(output(second).relatedItems).toMatchObject([{ title: 'Item 25' }]);
+    expect(output(second).listPage).not.toHaveProperty('nextOffset');
+    const past = await call(26);
+    expect(output(past).relatedItems).toEqual([]);
+    expect(contentText(past)).toContain('end of list');
+    for (const result of [first, second, past]) {
+      expect(output(result).withdrawal).toEqual({ dates: [] });
+      expect(output(result)).not.toHaveProperty('dates');
+      expect(contentText(result)).toContain('**Withdrawn:** date unavailable');
+    }
+  });
+});
+
 const listEntry = (list: RecordList, i: number) => {
   const label = `${list}-${i}`;
   switch (list) {
@@ -81,6 +304,17 @@ const listEntry = (list: RecordList, i: number) => {
 };
 
 describe('selected record lists', () => {
+  it('returns a canonical list page and section echo for a list alias', async () => {
+    initServices([DRYAD_234]);
+    const args = { doi: '10.5061/dryad.234', sections: ['rights'], offset: 0 };
+    const call = (list: string) => runToolContract(getWorkTool, { ...args, list });
+    const result = await call(' Related_IDENTIFIERS ');
+    expect(output(result).listPage?.list).toBe('relatedIdentifiers');
+    expect(output(result).sections).toEqual(['rights', 'relatedIdentifiers']);
+    expect(contentText(result)).toContain('**List page:** relatedIdentifiers');
+    expect(result).toEqual(await call('relatedIdentifiers'));
+  });
+
   it('decodes named references in titles and rendered descriptions, preserving deposited descriptions', async () => {
     const description = '<p>&beta;&alpha;&deg;&plusmn;&eacute; &amp;beta; &constructor; &beta</p>';
     initServices([
@@ -1439,6 +1673,7 @@ describe('sections', () => {
   const SECTIONS = [
     'creators',
     'contributors',
+    'container',
     'dates',
     'subjects',
     'descriptions',

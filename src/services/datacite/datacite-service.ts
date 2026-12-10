@@ -1,8 +1,9 @@
 /**
  * @fileoverview DataCite REST client: `/dois` search and lookups, `/events`,
  * `/repositories`, and content negotiation at `/dois/{mime}/{doi}`, all through
- * one paced, cached, retried HTTP boundary on `api.datacite.org`. Every `/dois`
- * call sends `affiliation=true&publisher=true` so the parsed shape never changes.
+ * one paced, cached, retried HTTP boundary on `api.datacite.org`. Record and
+ * graph calls request structured affiliations and publishers. Search uses
+ * creator names and requests dates in its sparse fieldset.
  * @module services/datacite/datacite-service
  */
 
@@ -204,7 +205,7 @@ const LONGEST_SORT = Object.values(SORT_ORDERS).reduce((longest, sort) =>
 );
 
 /** The `/dois` URL of one search page. */
-function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>): string {
+function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>, legacy = false): string {
   const { filters } = request;
   return buildUrl('/dois', [
     ['query', request.query],
@@ -224,9 +225,12 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>): string
       ? ['page[cursor]', request.page.cursor]
       : ['page[number]', request.page.number],
     ['disable-facets', request.facets ? 'false' : undefined],
-    ['fields[dois]', request.withGeoLocations ? `${SEARCH_FIELDS},geoLocations` : SEARCH_FIELDS],
+    [
+      'fields[dois]',
+      `${SEARCH_FIELDS}${legacy ? '' : ',dates'}${request.withGeoLocations ? ',geoLocations' : ''}`,
+    ],
     ['include', 'client'],
-    ['affiliation', 'true'],
+    ['affiliation', legacy ? 'true' : undefined],
     ['publisher', 'true'],
   ]);
 }
@@ -238,22 +242,27 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>): string
  * {@link CURSOR_TOKEN_ALLOWANCE} characters, with `geoLocations` in `fields[dois]`
  * when `withGeoLocations` says the request carries it. It reads only what a work
  * cursor fingerprints (the `bbox` that sets `withGeoLocations` rides in `query`),
- * so every page of a walk gets the same answer.
+ * so every page of a walk gets the same answer. Legacy sizing reconstructs the
+ * fieldset and affiliation flag that previous releases used for place selection.
  */
 export const worksSearchFits = (
   query: string,
   filters: WorkSearchFilters,
   withGeoLocations = false,
+  legacy = false,
 ): boolean =>
-  worksSearchUrl({
-    query,
-    filters,
-    sort: LONGEST_SORT,
-    size: 1000,
-    facets: true,
-    page: { cursor: 'x'.repeat(CURSOR_TOKEN_ALLOWANCE) },
-    withGeoLocations,
-  }).length <= MAX_URL_CHARS;
+  worksSearchUrl(
+    {
+      query,
+      filters,
+      sort: LONGEST_SORT,
+      size: 1000,
+      facets: true,
+      page: { cursor: 'x'.repeat(CURSOR_TOKEN_ALLOWANCE) },
+      withGeoLocations,
+    },
+    legacy,
+  ).length <= MAX_URL_CHARS;
 
 /** A `/dois` page of the records matching a composed query, newest first. */
 const queryUrl = (query: string, fields: string, size: number): string =>

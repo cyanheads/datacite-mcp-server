@@ -16,6 +16,7 @@ import { RELATION_TYPE_IDS, resolveRelationType } from '@/services/reference/voc
 import { missFields, missGuidance } from './_miss.js';
 import { blankAsUnset, doiString, enumish, optionalArray } from './_schemas.js';
 import { descriptionQuote, flattenInline, num, orNA, urlLink } from './_text.js';
+import { withdrawalLine, withdrawalSchema } from './_withdrawal.js';
 
 const PersonSchema = z
   .object({
@@ -50,9 +51,11 @@ const PersonSchema = z
             identifier: z.string().describe('The identifier as deposited.'),
             scheme: z.string().optional().describe('Identifier scheme, e.g. ISNI or ROR.'),
           })
-          .describe('A non-ORCID name identifier.'),
+          .describe(
+            'A deposited name identifier retained outside the explicitly typed ORCID slot.',
+          ),
       )
-      .describe('Other name identifiers.'),
+      .describe('Other name identifiers, including any URL used to infer the ORCID iD.'),
     affiliations: z
       .array(
         z
@@ -98,11 +101,13 @@ const recordLists = [
   'relatedItems',
   'geoLocations',
 ] as const;
+const resolveList = buildResolver(recordLists.map((id) => ({ id })));
 
 /** The record groups `sections` selects, each named for the output field it gates, in echo order. */
 const recordSections = [
   'creators',
   'contributors',
+  'container',
   'dates',
   'subjects',
   'descriptions',
@@ -137,7 +142,7 @@ function withSections<T extends object>(work: T, kept: ReadonlySet<string>): Par
 export const getWorkTool = tool('datacite_get_work', {
   title: 'Get DataCite work',
   description:
-    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, related identifiers with their relation types, related items (the journal or book it appears in, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
+    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, the REST container (published venue), related identifiers with their relation types, related items (e.g. a journal or book, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. A deposited withdrawal marker is always returned when present, even without the dates group. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -177,7 +182,7 @@ export const getWorkTool = tool('datacite_get_work', {
   ],
 
   input: z.object({
-    list: blankAsUnset(z.enum(recordLists).optional()).describe(
+    list: blankAsUnset(enumish(recordLists, resolveList).optional()).describe(
       'One capped list to page in deposit order; other record fields keep their default caps. relation_types selects relatedIdentifiers.',
     ),
     relation_types: optionalArray(
@@ -196,7 +201,7 @@ export const getWorkTool = tool('datacite_get_work', {
       enumish(recordSections, resolveSection),
       recordSections.length,
     ).describe(
-      'Return only these record groups, any case: creators, contributors, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats, alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, and record timestamps always return; list and relation_types add their own group. Omit for the full record.',
+      'Return only these record groups, any case: creators, contributors, container, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats, alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, record timestamps, and any withdrawal marker always return; list and relation_types add their own group. Omit for the full record.',
     ),
   }),
 
@@ -302,6 +307,20 @@ export const getWorkTool = tool('datacite_get_work', {
       .string()
       .optional()
       .describe(found('Language as deposited, usually an ISO 639-1 code such as en.')),
+    container: z
+      .object({
+        type: z.string().optional().describe('Container type, e.g. Series.'),
+        title: z.string().optional().describe('Container title as plain text.'),
+        identifier: z.string().optional().describe('Container identifier as supplied.'),
+        identifierType: z.string().optional().describe('Identifier type, e.g. ISSN.'),
+        volume: z.string().optional().describe('Volume as supplied.'),
+        issue: z.string().optional().describe('Issue as supplied.'),
+        firstPage: z.string().optional().describe('First page as supplied.'),
+        lastPage: z.string().optional().describe('Last page as supplied.'),
+      })
+      .optional()
+      .describe(found('Venue from the REST container, independent of related items.')),
+    withdrawal: withdrawalSchema,
     dates: z
       .array(
         z
@@ -724,6 +743,7 @@ export const getWorkTool = tool('datacite_get_work', {
     if (result.guidance) lines.push('', flattenInline(result.guidance));
     if (result.doiUrl) lines.push(`**Resolver:** ${urlLink(result.doiUrl)}`);
     if (result.landingUrl) lines.push(`**Landing page:** ${urlLink(result.landingUrl)}`);
+    if (result.withdrawal) lines.push(withdrawalLine(result.withdrawal));
     if (result.contentUrls?.length)
       lines.push(`**Content URLs:** ${result.contentUrls.map(urlLink).join(', ')}`);
     if (result.found) {
@@ -770,6 +790,24 @@ export const getWorkTool = tool('datacite_get_work', {
     };
     people('Creators', result.creators);
     people('Contributors', result.contributors);
+
+    if (result.container) {
+      const { type, title, identifier, identifierType, volume, issue, firstPage, lastPage } =
+        result.container;
+      lines.push('', '## Container');
+      for (const [label, value] of [
+        ['Type', type],
+        ['Title', title],
+        ['Identifier', identifier],
+        ['Identifier type', identifierType],
+        ['Volume', volume],
+        ['Issue', issue],
+        ['First page', firstPage],
+        ['Last page', lastPage],
+      ]) {
+        if (value !== undefined) lines.push(`- **${label}:** ${flattenInline(value)}`);
+      }
+    }
 
     if (result.dates?.length) {
       lines.push('', '## Dates');

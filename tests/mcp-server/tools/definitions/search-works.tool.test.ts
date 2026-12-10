@@ -14,8 +14,10 @@ import { searchWorksTool } from '@/mcp-server/tools/definitions/search-works.too
 import { decodeCursor, encodeCursor } from '@/services/datacite/cursor.js';
 import { worksSearchFits } from '@/services/datacite/datacite-service.js';
 import {
+  affiliationRorClause,
   bboxClause,
   funderIdClause,
+  orcidClause,
   placeClause,
   stableHash,
 } from '@/services/datacite/query-builder.js';
@@ -103,6 +105,162 @@ const expectStartCursorSpan = (result: ToolResultLike, sentence: string) => {
   expect(text).not.toContain('\\*');
   expect(markdownText(text)).toContain(sentence);
 };
+
+describe('work search query revisions', () => {
+  const creator = '0000-0002-1825-0097';
+  const affiliation = '05gq02987';
+  const funder = '10.13039/100000001';
+  const bbox = { west: 165, south: -20, east: 175, north: -10 };
+  const previous = {
+    creator:
+      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097")',
+    affiliation:
+      '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987"))',
+    funder:
+      'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001")',
+    bbox: '((geoLocations.geoLocationPoint.pointLatitude:[-20 TO -10] AND geoLocations.geoLocationPoint.pointLongitude:[165 TO 175]) OR (geoLocations.geoLocationBox.westBoundLongitude:[* TO 175] AND geoLocations.geoLocationBox.eastBoundLongitude:[165 TO *] AND geoLocations.geoLocationBox.southBoundLatitude:[* TO -10] AND geoLocations.geoLocationBox.northBoundLatitude:[-20 TO *]) OR (geoLocations.geoLocationPolygon.polygonPoint.pointLatitude:[-20 TO -10] AND geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[165 TO 175]))',
+  };
+  const funderUnavailable = {
+    match: onPath('https://api.ror.org', '/v2/organizations'),
+    respond: json({}, { status: 503 }),
+  };
+
+  it('keeps a prior combined query, including exact place, through two cursor continuations', async () => {
+    const place = 'aBc oF '.repeat(31).trim();
+    const text = '中'.repeat(670);
+    const exactPlace = `geoLocations.geoLocationPlace:"${place}"`;
+    const q = [
+      `(${text})`,
+      previous.creator,
+      previous.affiliation,
+      previous.funder,
+      exactPlace,
+      previous.bbox,
+    ].join(' AND ');
+    const fingerprint = stableHash(JSON.stringify({ q, f: {} }));
+    const cursor = encodeCursor({ q: fingerprint, t: 'second', c: 0, n: 1 });
+    const { http } = initServices([
+      {
+        match: dataCite('/dois', param('page[cursor]', 'second')),
+        respond: json({
+          ...doiList([row('10.5555/second', { created: '2026-01-02' })], { total: 3 }),
+          links: { next: 'https://api.datacite.org/dois?page%5Bcursor%5D=third' },
+        }),
+      },
+      {
+        match: dataCite('/dois', param('page[cursor]', 'third')),
+        respond: json(doiList([row('10.5555/third', { created: '2026-01-03' })], { total: 3 })),
+      },
+    ]);
+    const input = { creator, affiliation, funder, bbox, place, text };
+    const second = await run({ ...input, cursor });
+    expect(output(second).effectiveQuery).toBe(q);
+    expect(output(second).appliedFilters).toEqual({ ...previous, place: exactPlace });
+    const third = await run({ ...input, cursor: output(second).nextCursor });
+    expect(output(third).effectiveQuery).toBe(q);
+    expect(contentText(third)).toContain('**Last page.**');
+    expect(http.calls).toHaveLength(2);
+    expect(requestUrl(http, 1).searchParams.get('query')).toBe(q);
+  });
+
+  it('includes legacy exact identifier spellings in the actual query and both echoes', async () => {
+    const { http } = initServices([
+      funderUnavailable,
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+    ]);
+    const result = await run({ creator: '0000-0002-9391-528X', affiliation, funder });
+    expect(result.isError).toBeFalsy();
+    const expected = [
+      'http://orcid.org/0000-0002-9391-528X',
+      'https://www.orcid.org/0000-0002-9391-528X',
+      'orcid.org/0000-0002-9391-528X',
+      'https://ORCID.org/0000-0002-9391-528X',
+      'HTTPS://orcid.org/000000029391528X',
+      'https://orcid.org/0000-0002-9391-528x',
+      'https://orcid.org/0000-0002-9391-528X/',
+      'http://ror.org/05gq02987',
+      'http://doi.org/10.13039/100000001',
+      'https://dx.doi.org/10.13039/100000001',
+      'http://dx.doi.org/10.13039/100000001',
+    ];
+    expect(requestUrl(http, 1).searchParams.get('query')).toBe(output(result).effectiveQuery);
+    for (const value of expected) {
+      expect(output(result).effectiveQuery).toContain(`"${value}"`);
+      expect(markdownText(contentText(result))).toContain(`"${value}"`);
+    }
+    expect(output(result).totalCount).toBe(0);
+  });
+
+  it('queries reversed deposits and marks the wrapped match on both surfaces', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: json(
+          doiList([
+            row('10.17600/100040', {
+              geoLocations: [
+                {
+                  geoLocationBox: {
+                    westBoundLongitude: 163,
+                    eastBoundLongitude: -179,
+                    southBoundLatitude: -22,
+                    northBoundLatitude: 2,
+                  },
+                },
+              ],
+            }),
+          ]),
+        ),
+      },
+    ]);
+    const result = await run({ query: 'doi:"10.17600/100040"', bbox });
+    const q = requestUrl(http).searchParams.get('query');
+    expect(q).toContain('westBoundLongitude:{0 TO 180]');
+    expect(q).toContain('eastBoundLongitude:[-180 TO 0}');
+    expect(output(result).effectiveQuery).toBe(q);
+    expect(output(result).works[0]?.inBbox).toBe(true);
+    expect(contentText(result)).toContain('**In bbox:** yes');
+  });
+
+  it.each([785, 850])('discloses and pins fallback for %i CJK characters', async (length) => {
+    const text = '中'.repeat(length);
+    const q = `(${text}) AND ${previous.creator}`;
+    const { http } = initServices([
+      {
+        match: dataCite('/dois', param('page[cursor]', '1')),
+        respond: json({
+          ...doiList([row('10.5555/first', { created: '2026-01-01' })], { total: 2 }),
+          links: { next: 'https://api.datacite.org/dois?page%5Bcursor%5D=second' },
+        }),
+      },
+      {
+        match: dataCite('/dois', param('page[cursor]', 'second')),
+        respond: json(doiList([row('10.5555/second', { created: '2026-01-02' })], { total: 2 })),
+      },
+    ]);
+    const first = await run({ creator, text, cursor: '*', limit: 1 });
+    expect(output(first).effectiveQuery).toBe(q);
+    expect(output(first).appliedFilters.creator).toBe(previous.creator);
+    expect(output(first).notice).toContain('which can omit matches');
+    expect(contentText(first)).toContain('which can omit matches');
+    const cursor = output(first).nextCursor;
+    const second = await run({ creator, text, cursor, limit: 1 });
+    expect(output(second).effectiveQuery).toBe(q);
+    expect(output(second).nextCursor).toBeUndefined();
+    expect(output(second).notice).toContain('some matches may be omitted');
+    expect(contentText(second)).toContain('some matches may be omitted');
+    const restarted = await run({ creator, text, cursor: '*', limit: 1 });
+    expect(output(restarted).effectiveQuery).toBe(q);
+    const recovery = 'shorten the search if it still uses the previous filters';
+    expect(output(second).notice).toContain(recovery);
+    expect(markdownText(contentText(second))).toContain(recovery);
+    expect(requestUrl(http, 1).searchParams.get('query')).toBe(q);
+    const invalid = await run({ creator, text: `${text}a`, cursor });
+    expectToolError(invalid, 'invalid_cursor', JsonRpcErrorCode.ValidationError);
+    expect(contentText(invalid)).toContain('Repeat the exact query and filters');
+    expect(http.calls).toHaveLength(2);
+  });
+});
 
 describe('country filtering', () => {
   it.each(['UK', 'uk'])(
@@ -810,9 +968,9 @@ describe('request parameters', () => {
     });
     const query =
       '(glacier) AND ' +
-      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097") AND ' +
-      '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987")) AND ' +
-      'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001") AND ' +
+      `${orcidClause('0000-0002-1825-0097')} AND ` +
+      `${affiliationRorClause('05gq02987')} AND ` +
+      `${funderIdClause('10.13039/100000001')} AND ` +
       'subjects.subject:"Glaciology" AND ' +
       'subjects.subject:("FOS: Earth and related environmental sciences") AND ' +
       'provider_id:"kadq" AND ' +
@@ -829,22 +987,18 @@ describe('request parameters', () => {
       'page[size]': '20',
       'page[number]': '1',
       'fields[dois]':
-        'doi,titles,creators,publicationYear,types,publisher,version,rightsList,descriptions,url,citationCount,viewCount,downloadCount,versionCount,created,client',
+        'doi,titles,creators,publicationYear,types,publisher,version,rightsList,descriptions,url,citationCount,viewCount,downloadCount,versionCount,created,client,dates',
       include: 'client',
-      affiliation: 'true',
       publisher: 'true',
     });
     const out = output(result);
     expect(out.effectiveQuery).toBe(query);
     expect(out.appliedFilters).toEqual({
       resource_types: 'resource-type-id=dataset',
-      creator:
-        'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097")',
-      affiliation:
-        '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987"))',
+      creator: orcidClause('0000-0002-1825-0097'),
+      affiliation: affiliationRorClause('05gq02987'),
       affiliation_country: 'affiliation-country=CH',
-      funder:
-        'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001")',
+      funder: funderIdClause('10.13039/100000001'),
       subject: 'subjects.subject:"Glaciology"',
       fields_of_science: 'subjects.subject:("FOS: Earth and related environmental sciences")',
       repository_ids: 'client-id=ethz.wgms',
@@ -890,9 +1044,9 @@ describe('request parameters', () => {
       expect(keys).not.toContain(banned);
     }
     expect(requestUrl(http, 1).searchParams.get('query')).toBe(
-      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097") AND ' +
-        '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987")) AND ' +
-        'fundingReferences.funderIdentifier:("10.13039/100000001" OR "https://doi.org/10.13039/100000001") AND ' +
+      `${orcidClause('0000-0002-1825-0097')} AND ` +
+        `${affiliationRorClause('05gq02987')} AND ` +
+        `${funderIdClause('10.13039/100000001')} AND ` +
         'subjects.subject:"Glaciology" AND ' +
         'subjects.subject:("FOS: Nanotechnology" OR "FOS: Nano-technology") AND ' +
         'provider_id:"dryad" AND publicationYear:[2020 TO *]',
@@ -906,8 +1060,7 @@ describe('request parameters', () => {
     'sends an affiliation $label as a creator/contributor query clause covering bare and URL forms, never affiliation-id',
     async ({ affiliation }) => {
       const { http } = zeroHits();
-      const expectedClause =
-        '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))';
+      const expectedClause = affiliationRorClause('00ysfqy60');
       const result = await run({ affiliation });
       const url = requestUrl(http);
       expect(url.searchParams.has('affiliation-id')).toBe(false);
@@ -966,8 +1119,7 @@ describe('request parameters', () => {
         }),
       },
     ]);
-    const affClause =
-      '(creators.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60") OR contributors.affiliation.affiliationIdentifier:("00ysfqy60" OR "https://ror.org/00ysfqy60"))';
+    const affClause = affiliationRorClause('00ysfqy60');
     const provClause = 'provider_id:("dryad" OR "cern")';
     const expectedQuery = `${affClause} AND ${provClause}`;
     const baseInput = {
@@ -1136,7 +1288,7 @@ describe('request parameters', () => {
 
     it('counts the bbox clause and the geoLocations field it adds when sizing the place clause', async () => {
       const { http } = zeroHits();
-      const text = '中'.repeat(720);
+      const text = '中'.repeat(675);
       const bbox = { west: -115.5, south: 31, east: -105.5, north: 43.5 };
       await run({ ...widest, text, bbox });
       expect(requestUrl(http, 0).searchParams.get('fields[dois]')).toMatch(/,geoLocations$/);
@@ -1249,8 +1401,7 @@ describe('request parameters', () => {
   it('reads an orcid.org URL with a trailing slash as the ORCID iD it names', async () => {
     const { http } = zeroHits();
     const result = await run({ creator: ' https://orcid.org/0000-0002-1825-0097/ ' });
-    const clause =
-      'creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097")';
+    const clause = orcidClause('0000-0002-1825-0097');
     expect(result.isError).toBeFalsy();
     expect(requestUrl(http).searchParams.get('query')).toBe(clause);
     expect(output(result).appliedFilters).toEqual({ creator: clause });
@@ -1370,7 +1521,6 @@ describe('request parameters', () => {
       'page[number]',
       'fields[dois]',
       'include',
-      'affiliation',
       'publisher',
     ]);
     expect(url.searchParams.get('query')).toBe('*');
@@ -1400,9 +1550,9 @@ describe('request parameters', () => {
 describe('bbox', () => {
   /** `fields[dois]` of a search row, percent-encoded as the request carries it. */
   const SEARCH_FIELDS_ENCODED =
-    'doi%2Ctitles%2Ccreators%2CpublicationYear%2Ctypes%2Cpublisher%2Cversion%2CrightsList%2Cdescriptions%2Curl%2CcitationCount%2CviewCount%2CdownloadCount%2CversionCount%2Ccreated%2Cclient';
+    'doi%2Ctitles%2Ccreators%2CpublicationYear%2Ctypes%2Cpublisher%2Cversion%2CrightsList%2Cdescriptions%2Curl%2CcitationCount%2CviewCount%2CdownloadCount%2CversionCount%2Ccreated%2Cclient%2Cdates';
 
-  it('sends a call without bbox byte for byte as 0.2.2 did, with no inBbox on any surface', async () => {
+  it('uses the search fieldset without geoLocations or an inBbox badge when bbox is absent', async () => {
     const { http } = initServices([
       {
         match: dataCite('/dois'),
@@ -1419,7 +1569,7 @@ describe('bbox', () => {
     expect((http.calls[0] as FetchMockHarness['calls'][number]).request.url).toBe(
       'https://api.datacite.org/dois?query=%28streamflow%29+AND+geoLocations.geoLocationPlace%3A%28*Colorado*+OR+*colorado*+OR+*COLORADO*%29' +
         `&sort=relevance&page%5Bsize%5D=5&page%5Bnumber%5D=1&fields%5Bdois%5D=${SEARCH_FIELDS_ENCODED}` +
-        '&include=client&affiliation=true&publisher=true',
+        '&include=client&publisher=true',
     );
     const [work] = output(result).works;
     expect(work).toEqual({ doi: '10.5555/geo', creators: [], creatorCount: 0, licenses: [] });
@@ -1427,13 +1577,8 @@ describe('bbox', () => {
     expect(contentText(result)).not.toContain('bbox');
   });
 
-  /** Live: with text streamflow, this clause matched 186 works (streamflow alone: 9,987). */
-  const COLORADO_CLAUSE =
-    '((geoLocations.geoLocationPoint.pointLatitude:[31 TO 43.5] AND geoLocations.geoLocationPoint.pointLongitude:[-115.5 TO -105.5])' +
-    ' OR (geoLocations.geoLocationBox.westBoundLongitude:[* TO -105.5] AND geoLocations.geoLocationBox.eastBoundLongitude:[-115.5 TO *]' +
-    ' AND geoLocations.geoLocationBox.southBoundLatitude:[* TO 43.5] AND geoLocations.geoLocationBox.northBoundLatitude:[31 TO *])' +
-    ' OR (geoLocations.geoLocationPolygon.polygonPoint.pointLatitude:[31 TO 43.5] AND geoLocations.geoLocationPolygon.polygonPoint.pointLongitude:[-115.5 TO -105.5]))';
   const COLORADO = { west: -115.5, south: 31, east: -105.5, north: 43.5 };
+  const COLORADO_CLAUSE = bboxClause(COLORADO);
   /** The recorded page's box: lat 36–37, lon -90 to -89. */
   const KENTUCKY = { west: -90, south: 36, east: -89, north: 37 };
   const RECORDED_DOIS = [
@@ -1479,9 +1624,10 @@ describe('bbox', () => {
   it('flags each recorded row by its own locations and counts the cross-paired ones in one notice', async () => {
     const { http } = recordedPage();
     const result = await run({ query: recordedQuery, bbox: KENTUCKY, sort: 'newest', limit: 10 });
-    const recorded = fixtureJson<RawDoiList>('datacite/works/bbox-cross-paired.json');
-    expect((http.calls[0] as FetchMockHarness['calls'][number]).request.url).toBe(
-      recorded.links?.self,
+    const url = requestUrl(http);
+    expect(url.searchParams.get('query')).toBe(`(${recordedQuery}) AND ${bboxClause(KENTUCKY)}`);
+    expect(url.searchParams.get('fields[dois]')).toBe(
+      `${decodeURIComponent(SEARCH_FIELDS_ENCODED)},geoLocations`,
     );
     const flags = Object.fromEntries(output(result).works.map((w) => [w.doi, w.inBbox]));
     expect(flags).toEqual({
@@ -1550,7 +1696,7 @@ describe('bbox', () => {
     const notice = [
       'No DataCite works matched.',
       'Place matching looks for the value inside deposited place names as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized; give a name with other mixed capitalization as deposited, or try one word of it.',
-      'bbox matches only works that deposit coordinates (a point, box, or polygon); place reaches works that name a place without them.',
+      'bbox matches only works that deposit coordinates (a point, box, or polygon). Reversed deposited longitude bounds entirely east or entirely west of zero can be missed. place reaches works that name a place without coordinates.',
       'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
     ].join(' ');
     expect(output(result).notice).toBe(notice);
@@ -1734,7 +1880,7 @@ describe('version_scope', () => {
       min_citations: 1,
       version_scope: 'releases',
     });
-    const composed = `(titles.title:glacier) AND (mass balance) AND creators.nameIdentifiers.nameIdentifier:("0000-0002-1825-0097" OR "https://orcid.org/0000-0002-1825-0097") AND publicationYear:[2024 TO *] AND ${RELEASES}`;
+    const composed = `(titles.title:glacier) AND (mass balance) AND ${orcidClause('0000-0002-1825-0097')} AND publicationYear:[2024 TO *] AND ${RELEASES}`;
     expect(requestUrl(http).searchParams.get('query')).toBe(composed);
     expect(requestUrl(http).searchParams.get('has-citations')).toBe('1');
     expect(output(result).effectiveQuery).toBe(composed);
@@ -2376,23 +2522,23 @@ describe('request URL length', () => {
       name: 'text of 1,990 Cyrillic letters',
       input: { text: 'д'.repeat(1990) },
       message:
-        'This search would send DataCite a 12,282-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,945 bytes).',
-      data: { urlBytes: 12_282, inputs: [{ input: 'text', bytes: 11_945 }] },
+        'This search would send DataCite a 12,273-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,945 bytes).',
+      data: { urlBytes: 12_273, inputs: [{ input: 'text', bytes: 11_945 }] },
     },
     {
       name: 'a query of 2,000 CJK characters',
       input: { query: '中'.repeat(2000) },
       message:
-        'This search would send DataCite an 18,342-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `query` (18,005 bytes).',
-      data: { urlBytes: 18_342, inputs: [{ input: 'query', bytes: 18_005 }] },
+        'This search would send DataCite an 18,333-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `query` (18,005 bytes).',
+      data: { urlBytes: 18_333, inputs: [{ input: 'query', bytes: 18_005 }] },
     },
     {
       // The name goes into the URL twice: once for creators, once for contributors.
       name: 'a 500-character CJK affiliation',
       input: { affiliation: '中'.repeat(500) },
       message:
-        'This search would send DataCite a 9,417-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `affiliation` (9,081 bytes).',
-      data: { urlBytes: 9417, inputs: [{ input: 'affiliation', bytes: 9081 }] },
+        'This search would send DataCite a 9,408-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `affiliation` (9,081 bytes).',
+      data: { urlBytes: 9408, inputs: [{ input: 'affiliation', bytes: 9081 }] },
     },
   ] satisfies Array<{ name: string; input: Input; message: string; data: object }>)(
     'rejects $name before any request, naming the input and its bytes',
@@ -2419,10 +2565,10 @@ describe('request URL length', () => {
     });
     const error = expectTooLong(
       result,
-      'This search would send DataCite an 18,569-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `affiliation` (6,087 bytes), `funder` (3,047 bytes), `place` (3,043 bytes), `creator` (3,032 bytes), `subject` (3,030 bytes).',
+      'This search would send DataCite an 18,560-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `affiliation` (6,087 bytes), `funder` (3,047 bytes), `place` (3,043 bytes), `creator` (3,032 bytes), `subject` (3,030 bytes).',
     );
     expect(error.data).toMatchObject({
-      urlBytes: 18_569,
+      urlBytes: 18_560,
       maxUrlBytes: MAX_URL_CHARS,
       inputs: [
         { input: 'affiliation', bytes: 6087 },
@@ -2450,16 +2596,16 @@ describe('request URL length', () => {
     });
     /**
      * &funded-by=021nxhr62 (20) + &include-funder-child-organizations=true (40); &client-id=dryad.dryad (22);
-     * &has-citations=2 (16); affiliation ROR clause (+AND+ …, 237); provider_ids clause (+AND+ …, 50);
+     * &has-citations=2 (16); affiliation ROR clause (+AND+ …, 321); provider_ids clause (+AND+ …, 50);
      * +AND+language%3Aen (18); +AND+publicationYear%3A%5B2010+TO+*%5D (38).
      */
     const error = expectTooLong(
       result,
-      'This search would send DataCite a 12,723-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,951 bytes), `affiliation` (237 bytes), `funder` (60 bytes), `provider_ids` (50 bytes), `published` (38 bytes), `repository_ids` (22 bytes), `language` (18 bytes), `min_citations` (16 bytes).',
+      'This search would send DataCite a 12,798-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (11,951 bytes), `affiliation` (321 bytes), `funder` (60 bytes), `provider_ids` (50 bytes), `published` (38 bytes), `repository_ids` (22 bytes), `language` (18 bytes), `min_citations` (16 bytes).',
     );
     expect(error.data?.inputs).toEqual([
       { input: 'text', bytes: 11_951 },
-      { input: 'affiliation', bytes: 237 },
+      { input: 'affiliation', bytes: 321 },
       { input: 'funder', bytes: 60 },
       { input: 'provider_ids', bytes: 50 },
       { input: 'published', bytes: 38 },
@@ -2484,9 +2630,7 @@ describe('request URL length', () => {
     });
     expect(result.isError).toBeFalsy();
     const sentQuery = requestUrl(http).searchParams.get('query') ?? '';
-    expect(sentQuery).toContain(
-      '(creators.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987") OR contributors.affiliation.affiliationIdentifier:("05gq02987" OR "https://ror.org/05gq02987"))',
-    );
+    expect(sentQuery).toContain(affiliationRorClause('05gq02987'));
     expect(sentQuery).toContain('provider_id:("dryad" OR "cern")');
     expect(sentQuery).toContain('geoLocations.geoLocationPlace:"Alps"');
     expect(output(result).appliedFilters.place).toBe('geoLocations.geoLocationPlace:"Alps"');
@@ -2497,28 +2641,28 @@ describe('request URL length', () => {
   it('sends an 8,201-byte request and rejects an 8,202-byte one unsent', async () => {
     const { http } = served();
     // 1,300 Cyrillic letters take six URL bytes each; a Latin letter takes one.
-    const atLimit = await run({ text: `${'д'.repeat(1300)}${'a'.repeat(59)}` });
+    const atLimit = await run({ text: `${'д'.repeat(1300)}${'a'.repeat(68)}` });
     expect(atLimit.isError).toBeFalsy();
     expect(http.calls).toHaveLength(1);
     expect(sentLength(http, 0)).toBe(MAX_URL_CHARS);
 
-    const pastLimit = await run({ text: `${'д'.repeat(1300)}${'a'.repeat(60)}` });
+    const pastLimit = await run({ text: `${'д'.repeat(1300)}${'a'.repeat(69)}` });
     const error = expectTooLong(
       pastLimit,
-      'This search would send DataCite an 8,202-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,865 bytes).',
+      'This search would send DataCite an 8,202-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,874 bytes).',
     );
     expect(error.data).toMatchObject({ urlBytes: 8202, maxUrlBytes: MAX_URL_CHARS });
     expect(http.calls).toHaveLength(1);
   });
 
-  it("searches 1,300 Cyrillic letters (8,142 bytes), though the place fallback's worst case counts them over", async () => {
+  it("searches 1,300 Cyrillic letters (8,133 bytes), though the place fallback's worst case counts them over", async () => {
     const { http } = served();
     const text = 'д'.repeat(1300);
     expect(worksSearchFits(`(${text})`, {})).toBe(false);
     const result = await run({ text });
     expect(result.isError).toBeFalsy();
     expect(http.calls).toHaveLength(1);
-    expect(sentLength(http, 0)).toBe(8142);
+    expect(sentLength(http, 0)).toBe(8133);
   });
 
   it('measures place after its exact fallback: sends the call that brings under the limit, rejects one still over', async () => {
@@ -2529,12 +2673,12 @@ describe('request URL length', () => {
     expect(requestUrl(http).searchParams.get('query')).toBe(
       `(${text}) AND geoLocations.geoLocationPlace:"Alps"`,
     );
-    expect(sentLength(http, 0)).toBe(8189);
+    expect(sentLength(http, 0)).toBe(8180);
 
     const over = await run({ text, place: 'a'.repeat(60) });
     const error = expectTooLong(
       over,
-      'This search would send DataCite an 8,245-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,811 bytes), `place` (103 bytes).',
+      'This search would send DataCite an 8,236-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,811 bytes), `place` (103 bytes).',
     );
     expect(error.data?.recovery).toEqual({ hint: RECOVERY });
     expect(http.calls).toHaveLength(1);
@@ -2550,7 +2694,7 @@ describe('request URL length', () => {
     const result = await run({ text: 'д'.repeat(1300), bbox });
     const error = expectToolError(result, 'request_too_long', JsonRpcErrorCode.ValidationError);
     expect(error.data).toMatchObject({
-      urlBytes: 8142 + clauseBytes + fieldBytes,
+      urlBytes: 8133 + clauseBytes + fieldBytes,
       inputs: [
         { input: 'text', bytes: 7811 },
         { input: 'bbox', bytes: clauseBytes + fieldBytes },
@@ -2579,13 +2723,13 @@ describe('request URL length', () => {
     ]);
     const first = await run({ text, cursor: '*' });
     expect(first.isError).toBeFalsy();
-    expect(sentLength(http, 0)).toBe(8140);
+    expect(sentLength(http, 0)).toBe(8131);
 
     // Page 2 sends the 100-character token where page 1 sent "1".
     const second = await run({ text, cursor: output(first).nextCursor as string });
     const error = expectTooLong(
       second,
-      'This search would send DataCite an 8,239-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,805 bytes).',
+      'This search would send DataCite an 8,230-byte request URL; DataCite refuses URLs over 8,201 bytes. Shorten `text` (7,805 bytes).',
     );
     const hint =
       'Shorten or drop the inputs this error names, then start a new walk with cursor "*": a later page of a walk sends DataCite a longer cursor token than its first page, and a walk cannot continue under changed inputs.';

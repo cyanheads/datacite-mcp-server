@@ -125,10 +125,22 @@ export interface RawTypes {
   resourceTypeGeneral?: string | null;
 }
 
+/** Venue metadata exposed in the REST container object, independent of relatedItems. */
+export interface RawContainer {
+  firstPage?: string | null;
+  identifier?: string | null;
+  identifierType?: string | null;
+  issue?: string | null;
+  lastPage?: string | null;
+  title?: string | null;
+  type?: string | null;
+  volume?: string | null;
+}
+
 /** Attributes of a `dois` resource; which appear depends on `fields[dois]`. */
 export interface RawDoiAttributes {
   citationCount?: number | null;
-  container?: unknown;
+  container?: RawContainer | null;
   contentUrl?: string[] | string | null;
   contributors?: RawCreator[] | null;
   created?: string | null;

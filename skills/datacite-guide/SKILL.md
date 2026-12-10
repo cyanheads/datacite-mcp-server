@@ -4,7 +4,7 @@ description: Use with datacite_* tools to attribute research outputs, find datas
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -22,6 +22,7 @@ Use DataCite for deposited metadata about datasets, software, and other research
 
 - Before attributing a result to a person or funder, inspect its creators or funding references with `datacite_get_work`, passing `sections` (`creators`, `fundingReferences`) to skip long descriptions. Name searches match inside one creator or one funding reference, so they do not join tokens from two co-authors, but a different person or funder with the same name still matches; a search hit alone does not establish identity. Prefer a verified identifier when available.
 - Before reporting a work absent, distinguish an empty search from a DOI lookup's miss classification. A nonpublic record, another agency's DOI, and an unanswered agency lookup do not establish nonexistence.
+- Before reusing a findable work, check `withdrawal` on the search row or the DOI lookup, including when `sections` excludes `dates`. Its presence means the deposit marks the work as withdrawn. `withdrawal.dates` keeps usable dates in deposit order, including repeats. An empty array means the deposit marks a withdrawal without a usable date.
 - Before calling a relation inventory complete, inspect coverage, hydration state, and notices. Reverse metadata, Event Data, node counts, and edges can each be incomplete; increasing the node allowance does not remove every source limit. When reverse records go unread, the notice names the `datacite_search_works` query that lists matching records, unless that query is over 2,000 characters or its search would pass DataCite's URL limit; run it to read the rest. Under `relation_types`, `reverseMetadata.total` and `secondHop.total` are upstream match-count upper bounds and that suggested `datacite_search_works` query can return non-paired matches because DataCite indexes `relatedIdentifiers` and `relatedItems` flat (edges returned by `datacite_trace_relations` remain pair-verified client-side). Pass `relation_types: ["HasPart", "IsPartOf"]` to also read Event Data part links when a work reports parts without deposited related identifiers.
 - Read each edge as an assertion by its `from` node. Metadata and reverse-metadata sources can be two routes to the same assertion, not independent corroboration.
 - Before treating a zero-hit syntax query as evidence of absence, check its field paths with `datacite_list_reference`. Unknown fields can return zero without an error; use literal text search when field syntax is unnecessary.

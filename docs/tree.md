@@ -1,6 +1,6 @@
 # datacite-mcp-server - Directory Structure
 
-Generated on: 2026-11-26 02:11:23
+Generated on: 2026-12-10 14:09:04
 
 ```text
 datacite-mcp-server/
@@ -149,6 +149,7 @@ datacite-mcp-server/
 │   │           ├── _miss.ts
 │   │           ├── _schemas.ts
 │   │           ├── _text.ts
+│   │           ├── _withdrawal.ts
 │   │           ├── get-citation.tool.ts
 │   │           ├── get-work.tool.ts
 │   │           ├── list-reference.tool.ts
@@ -259,6 +260,7 @@ datacite-mcp-server/
 │   │           ├── input-bounds.test.ts
 │   │           ├── list-reference.tool.test.ts
 │   │           ├── search-repositories.tool.test.ts
+│   │           ├── search-withdrawal.test.ts
 │   │           ├── search-works.tool.test.ts
 │   │           ├── trace-relations.tool.test.ts
 │   │           └── upstream-errors.test.ts
