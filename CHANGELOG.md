@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.6](changelog/0.2.x/0.2.6.md) — 2026-12-20
+
+DataCite search results can include grant details and creator identifiers, and work records flag superseded DOIs across section selections.
+
 ## [0.2.5](changelog/0.2.x/0.2.5.md) — 2026-12-10
 
 Find more DataCite works with exact identifier and geographic filters, and retrieve deposited venue and withdrawal metadata.
@@ -32,7 +36,7 @@ Normalize deposited metadata and continue capped DataCite reads.
 
 ## [0.1.2](changelog/0.1.x/0.1.2.md) — 2026-10-09
 
-Moves to @cyanheads/mcp-ts-core 0.13.14 from 0.13.8: tool error results carry a request id, \"true\"/\"false\" for a boolean argument and null at an optional one are repaired, the server.json HTTP entry starts the HTTP transport, the Docker image drops musl bindings, and the public hosted endpoint is listed in server.json and the README.
+Moves to @cyanheads/mcp-ts-core 0.13.14 from 0.13.8: tool error results carry a request id, "true"/"false" for a boolean argument and null at an optional one are repaired, the server.json HTTP entry starts the HTTP transport, the Docker image drops musl bindings, and the public hosted endpoint is listed in server.json and the README.
 
 ## [0.1.1](changelog/0.1.x/0.1.1.md) — 2026-09-26
 
