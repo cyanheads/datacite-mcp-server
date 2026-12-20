@@ -13,6 +13,7 @@ import { normalizeDoi } from '@/services/datacite/normalize.js';
 import { getRegistrationAgencyService } from '@/services/doi-ra/doi-ra-service.js';
 import { buildResolver } from '@/services/reference/lookup.js';
 import { RELATION_TYPE_IDS, resolveRelationType } from '@/services/reference/vocabularies.js';
+import { CreatorIdentifierSchema, FundingReferenceSchema, fundingLine } from './_attribution.js';
 import { missFields, missGuidance } from './_miss.js';
 import { blankAsUnset, doiString, enumish, optionalArray } from './_schemas.js';
 import { descriptionQuote, flattenInline, num, orNA, urlLink } from './_text.js';
@@ -20,11 +21,7 @@ import { withdrawalLine, withdrawalSchema } from './_withdrawal.js';
 
 const PersonSchema = z
   .object({
-    name: z
-      .string()
-      .describe(
-        'Plain-text name, with formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded; usually "Family, Given" for a person.',
-      ),
+    ...CreatorIdentifierSchema.shape,
     nameType: z.string().optional().describe('Personal or Organizational, when deposited.'),
     givenName: z
       .string()
@@ -40,10 +37,6 @@ const PersonSchema = z
       .describe(
         'Contributor role (contributors only), e.g. DataCurator; see datacite_list_reference topic contributor_types.',
       ),
-    orcid: z
-      .string()
-      .optional()
-      .describe('ORCID iD in 0000-0000-0000-0000 form, when deposited and valid.'),
     otherIdentifiers: z
       .array(
         z
@@ -56,16 +49,6 @@ const PersonSchema = z
           ),
       )
       .describe('Other name identifiers, including any URL used to infer the ORCID iD.'),
-    affiliations: z
-      .array(
-        z
-          .object({
-            name: z.string().describe('Plain-text affiliation name.'),
-            rorId: z.string().optional().describe('ROR ID (bare), when deposited.'),
-          })
-          .describe('One affiliation.'),
-      )
-      .describe('Affiliations.'),
   })
   .describe('A creator or contributor.');
 
@@ -142,7 +125,7 @@ function withSections<T extends object>(work: T, kept: ReadonlySet<string>): Par
 export const getWorkTool = tool('datacite_get_work', {
   title: 'Get DataCite work',
   description:
-    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, the REST container (published venue), related identifiers with their relation types, related items (e.g. a journal or book, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. A deposited withdrawal marker is always returned when present, even without the dates group. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
+    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, the REST container (published venue), related identifiers with their relation types, related items (e.g. a journal or book, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. Deposited withdrawal markers and IsObsoletedBy assertions always return, regardless of sections or paging. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -201,7 +184,7 @@ export const getWorkTool = tool('datacite_get_work', {
       enumish(recordSections, resolveSection),
       recordSections.length,
     ).describe(
-      'Return only these record groups, any case: creators, contributors, container, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats, alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, record timestamps, and any withdrawal marker always return; list and relation_types add their own group. Omit for the full record.',
+      'Return only these record groups, any case: creators, contributors, container, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats, alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, record timestamps, withdrawal markers, and supersededBy assertions always return; list and relation_types add their own group. Omit for the full record.',
     ),
   }),
 
@@ -321,6 +304,28 @@ export const getWorkTool = tool('datacite_get_work', {
       .optional()
       .describe(found('Venue from the REST container, independent of related items.')),
     withdrawal: withdrawalSchema,
+    supersededBy: z
+      .array(
+        z
+          .object({
+            relationType: z.literal('IsObsoletedBy').describe('Deposited supersession relation.'),
+            relatedIdentifier: z
+              .string()
+              .optional()
+              .describe('Replacement identifier, when deposited.'),
+            relatedIdentifierType: z
+              .string()
+              .optional()
+              .describe('Replacement identifier scheme, when deposited.'),
+          })
+          .describe('One deposited replacement assertion.'),
+      )
+      .optional()
+      .describe(
+        found(
+          'All IsObsoletedBy assertions from related identifiers then related items, independent of sections, filters and paging. Omitted when absent.',
+        ),
+      ),
     dates: z
       .array(
         z
@@ -376,28 +381,7 @@ export const getWorkTool = tool('datacite_get_work', {
       .optional()
       .describe(found('Descriptions.')),
     fundingReferences: z
-      .array(
-        z
-          .object({
-            funderName: z
-              .string()
-              .describe(
-                'Plain-text funder name, with formatting tags removed and entities decoded once.',
-              ),
-            funderIdentifier: z
-              .string()
-              .optional()
-              .describe('Funder identifier (ROR, Crossref Funder ID, …).'),
-            funderIdentifierType: z
-              .string()
-              .optional()
-              .describe('Scheme of funderIdentifier, e.g. ROR or Crossref Funder ID.'),
-            awardNumber: z.string().optional().describe('Award or grant number.'),
-            awardTitle: z.string().optional().describe('Award title.'),
-            awardUri: z.string().optional().describe('Award URI.'),
-          })
-          .describe('One funding reference.'),
-      )
+      .array(FundingReferenceSchema)
       .optional()
       .describe(
         found(
@@ -744,6 +728,15 @@ export const getWorkTool = tool('datacite_get_work', {
     if (result.doiUrl) lines.push(`**Resolver:** ${urlLink(result.doiUrl)}`);
     if (result.landingUrl) lines.push(`**Landing page:** ${urlLink(result.landingUrl)}`);
     if (result.withdrawal) lines.push(withdrawalLine(result.withdrawal));
+    for (const replacement of result.supersededBy ?? []) {
+      const target = replacement.relatedIdentifier
+        ? flattenInline(replacement.relatedIdentifier)
+        : 'identifier unavailable';
+      const scheme = replacement.relatedIdentifierType
+        ? ` (${flattenInline(replacement.relatedIdentifierType)})`
+        : '';
+      lines.push(`**Superseded by** (${replacement.relationType}): ${target}${scheme}`);
+    }
     if (result.contentUrls?.length)
       lines.push(`**Content URLs:** ${result.contentUrls.map(urlLink).join(', ')}`);
     if (result.found) {
@@ -834,17 +827,7 @@ export const getWorkTool = tool('datacite_get_work', {
     }
     if (result.fundingReferences?.length) {
       lines.push('', '## Funding');
-      for (const f of result.fundingReferences) {
-        const parts = [
-          f.funderIdentifier && `${f.funderIdentifierType ?? 'id'} ${f.funderIdentifier}`,
-          f.awardNumber && `award ${f.awardNumber}`,
-          f.awardTitle && `"${f.awardTitle}"`,
-          f.awardUri,
-        ].filter(Boolean);
-        lines.push(
-          `- ${flattenInline(f.funderName)}${parts.length ? ` — ${flattenInline(parts.join('; '))}` : ''}`,
-        );
-      }
+      for (const f of result.fundingReferences) lines.push(`- ${fundingLine(f)}`);
     }
     if (result.geoLocations?.length) {
       lines.push('', '## Geolocation');

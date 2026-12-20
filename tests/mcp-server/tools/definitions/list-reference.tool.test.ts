@@ -144,7 +144,17 @@ describe('datacite_list_reference', () => {
       expect(entry?.description, id).toContain('any case');
       expect(entry?.description, id).not.toMatch(/lowercase/i);
     }
-    for (const id of ['DOI', 'ROR ID', 'Repository ID', 'Provider ID']) {
+    for (const form of [
+      'doi:',
+      'info:doi/',
+      '%2F',
+      'dx.doi.org',
+      'trailing slash',
+      'leading zero',
+    ]) {
+      expect(byValue.get('Crossref Funder ID')?.description).toContain(form);
+    }
+    for (const id of ['DOI', 'ROR ID', 'Repository ID', 'Provider ID', 'Crossref Funder ID']) {
       const entry = byValue.get(id);
       const cells = [entry?.value, entry?.label, entry?.group, entry?.inverse, entry?.description];
       expect(text).toContain(`| ${cells.map((cell) => tableCell(cell ?? '')).join(' | ')} |`);

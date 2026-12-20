@@ -107,6 +107,84 @@ const expectStartCursorSpan = (result: ToolResultLike, sentence: string) => {
 };
 
 describe('work search query revisions', () => {
+  it.each(["'", '’', '‘', 'ʼ'])(
+    'groups whole alternatives for %s and echoes the sent query',
+    async (mark) => {
+      const { http } = zeroHits();
+      const result = await run({
+        creator: `O${mark}Brien`,
+        funder: "King's",
+        subject: "L'été",
+        affiliation: "King's College",
+        text: "O'Brien data+",
+        place: 'A–B',
+        query: 'titles.title:data',
+      });
+      const group = (render: (a: string) => string) =>
+        `(${["'", '’', '‘', 'ʼ'].map(render).join(' OR ')})`;
+      const filters = {
+        creator: group((a) => `creators.name:"O${a}Brien"~50`),
+        affiliation: group(
+          (a) =>
+            `(creators.affiliation.name:"King${a}s College" OR contributors.affiliation.name:"King${a}s College")`,
+        ),
+        funder: group((a) => `fundingReferences.funderName:"King${a}s"~50`),
+        subject: group((a) => `subjects.subject:"L${a}été"`),
+        place: `(${placeClause('A-B').clause} OR ${placeClause('A–B').clause})`,
+      };
+      const q = [
+        '(titles.title:data)',
+        group((a) => `(O${a}Brien data\\+)`),
+        ...Object.values(filters),
+      ].join(' AND ');
+      expect(requestUrl(http, 0).searchParams.get('query')).toBe(q);
+      expect(output(result).effectiveQuery).toBe(q);
+      expect(output(result).appliedFilters).toEqual(filters);
+      const rendered = markdownText(contentText(result));
+      expect(rendered).toContain(q);
+      for (const clause of Object.values(filters))
+        expect(rendered.split(clause).length).toBeGreaterThanOrEqual(3);
+    },
+  );
+  it.each([`O'Brien ${'中'.repeat(300)}`, `x${"'".repeat(499)}`])(
+    'discloses oversized apostrophe alternatives',
+    async (creator) => {
+      zeroHits();
+      const result = await run({ creator });
+      expect(output(result).effectiveQuery).toBe(`creators.name:"${creator}"~50`);
+      expect(output(result).notice).toContain('punctuation variants');
+      expect(contentText(result)).toContain('punctuation variants');
+    },
+  );
+  it('retains substring matching if only place dash alternatives overflow', async () => {
+    zeroHits();
+    const place = `Baden-Württemberg${'ö'.repeat(160)}`;
+    const result = await run({ place });
+    expect(output(result).appliedFilters.place).toBe(placeClause(place).clause);
+    expect(output(result).notice).toContain('punctuation variants');
+    expect(output(result).notice).not.toContain(PLACE_EXACT_NOTICE);
+  });
+  it('keeps apostrophes literal inside raw queries and normalized single DOIs', async () => {
+    zeroHits();
+    const result = await run({ query: 'titles.title:O’Brien', text: "doi:10.1234/A'B" });
+    expect(output(result).effectiveQuery).toBe("(titles.title:O’Brien) AND (10.1234/a'b)");
+  });
+
+  it('retains the pre-expansion name clause on a cursor continuation', async () => {
+    const q = 'creators.name:"O’Brien"~50';
+    const cursor = encodeCursor({
+      t: 'second',
+      q: stableHash(JSON.stringify({ q, f: {} })),
+      n: 1,
+      c: 0,
+    });
+    zeroHits();
+    const result = await run({ creator: 'O’Brien', cursor });
+    expect(output(result).effectiveQuery).toBe(q);
+    expect(output(result).appliedFilters.creator).toBe(q);
+    expect(output(result).notice).toContain('without punctuation variants');
+    expect(contentText(result)).toContain('without punctuation variants');
+  });
   const creator = '0000-0002-1825-0097';
   const affiliation = '05gq02987';
   const funder = '10.13039/100000001';
@@ -124,6 +202,63 @@ describe('work search query revisions', () => {
     match: onPath('https://api.ror.org', '/v2/organizations'),
     respond: json({}, { status: 503 }),
   };
+
+  it('retains literal wrapped FundRef and legacy punctuation with older identifier and bbox clauses', async () => {
+    const q = [
+      `(O'Brien data)`,
+      previous.creator,
+      previous.funder,
+      placeClause('A-B').clause,
+      previous.bbox,
+    ].join(' AND ');
+    const cursor = encodeCursor({
+      q: stableHash(JSON.stringify({ q, f: {} })),
+      t: 'second',
+      c: 0,
+      n: 1,
+    });
+    const { http } = zeroHits();
+    const input = {
+      cursor,
+      creator,
+      bbox,
+      place: 'A-B',
+      funder: `info:doi/${funder}`,
+      text: "O'Brien data",
+    };
+    const result = await run(input);
+    expect(output(result).effectiveQuery).toBe(q);
+    expect(output(result).appliedFilters.funder).toBe(previous.funder);
+    expect(markdownText(contentText(result))).toContain(q);
+    expect(requestUrl(http, 0).searchParams.get('query')).toBe(q);
+    const changed = await run({ ...input, text: 'O’Brien data' });
+    expectToolError(changed, 'invalid_cursor', JsonRpcErrorCode.ValidationError);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('keeps expanded names across cursor pages and rejects unrelated spellings', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois', param('page[cursor]', '1')),
+        respond: fixtureResponse('datacite/works/cursor-first.json'),
+      },
+      {
+        match: dataCite('/dois', param('page[cursor]', CURSOR_TOKEN)),
+        respond: json(emptyDoiList()),
+      },
+    ]);
+    const first = output(await run({ creator: "O'Brien", cursor: '*' }));
+    expect(first.effectiveQuery).toContain(' OR creators.name:"O’Brien"~50');
+    const second = await run({ creator: 'O’Brien', cursor: first.nextCursor });
+    expect(output(second).effectiveQuery).toBe(first.effectiveQuery);
+    expect(output(second).notice).not.toContain('without punctuation variants');
+    expectToolError(
+      await run({ creator: 'Other', cursor: first.nextCursor }),
+      'invalid_cursor',
+      JsonRpcErrorCode.ValidationError,
+    );
+    expect(http.calls).toHaveLength(2);
+  });
 
   it('keeps a prior combined query, including exact place, through two cursor continuations', async () => {
     const place = 'aBc oF '.repeat(31).trim();
@@ -433,6 +568,37 @@ describe('page shapes and required enrichment', () => {
       external_ids: [{ type: 'fundref', all: ['501100001659'] }],
     });
     const resolved = { number_of_results: 1, items: [fundrefItem('018mejw64')] };
+
+    it('resolves a wrapped FundRef once and resumes with a different wrapper', async () => {
+      const { http } = initServices([
+        rorRoute(resolved),
+        {
+          match: dataCite('/dois', param('page[cursor]', '1')),
+          respond: fixtureResponse('datacite/works/cursor-first.json'),
+        },
+        {
+          match: dataCite('/dois', param('page[cursor]', CURSOR_TOKEN)),
+          respond: json(emptyDoiList()),
+        },
+      ]);
+      const first = await run({
+        funder: 'https://dx.doi.org/10.13039%2f501100001659/',
+        include_child_funders: true,
+        cursor: '*',
+      });
+      expect(output(first).appliedFilters.funder).toBe(
+        'funded-by=018mejw64 (+ child organizations)',
+      );
+      expect(contentText(first)).toContain('018mejw64');
+      const cursor = output(first).nextCursor!;
+      expect(decodeCursor(cursor)?.f).toEqual({ id: FUNDREF, ror: '018mejw64' });
+      const second = await run({ funder: `doi:${FUNDREF}`, cursor, include_child_funders: true });
+      expect(output(second).appliedFilters.funder).toBe(
+        'funded-by=018mejw64 (+ child organizations)',
+      );
+      expect(requestUrl(http, 2).searchParams.get('funded-by')).toBe('018mejw64');
+      expect(http.calls).toHaveLength(3);
+    });
 
     it('looks the exact ROR up once, then sends funded-by with child organizations and echoes both', async () => {
       const { http } = initServices([

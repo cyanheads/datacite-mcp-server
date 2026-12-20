@@ -49,6 +49,33 @@ export function escapeQueryText(text: string): string {
 /** A double-quoted phrase with `"` and `\` escaped. */
 export const phrase = (value: string): string => `"${value.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
 
+/**
+ * OR complete clauses so proximity and multiword grouping apply within each
+ * spelling. Return null for an impossible fit, undefined for no alternatives.
+ * Each rendered form costs at least the input length in URL bytes.
+ */
+export function punctuationClause(
+  value: string,
+  kind: 'apostrophe' | 'dash',
+  render: (form: string) => string,
+  maxBytes: number,
+): string | null | undefined {
+  const marks = kind === 'dash' ? ['-', '–'] : ["'", '’', '‘', 'ʼ'];
+  let count = 1;
+  for (const char of value) {
+    if (!marks.includes(char)) continue;
+    count *= marks.length;
+    if (count * value.length > maxBytes) return null;
+  }
+  if (count === 1) return;
+  const pieces = value.split(kind === 'dash' ? /[-–]/ : /['’‘ʼ]/);
+  let forms = [pieces[0] ?? ''];
+  for (const tail of pieces.slice(1)) {
+    forms = forms.flatMap((prefix) => marks.map((mark) => `${prefix}${mark}${tail}`));
+  }
+  return `(${forms.map(render).join(' OR ')})`;
+}
+
 /** `field:("a" OR "b" …)` over the given phrases. */
 export const anyPhrase = (field: string, values: readonly string[]): string =>
   `${field}:(${values.map(phrase).join(' OR ')})`;

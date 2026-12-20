@@ -52,11 +52,13 @@ import {
   phrase,
   placeClause,
   providerIdsClause,
+  punctuationClause,
   singleLine,
   stableHash,
   yearRangeClause,
 } from '@/services/datacite/query-builder.js';
 import type { RawClientResource, RawFacet } from '@/services/datacite/types.js';
+import { SEARCH_INCLUDES } from '@/services/datacite/types.js';
 import {
   FIELD_OF_SCIENCE_IDS,
   fieldOfScienceLabels,
@@ -72,6 +74,7 @@ import {
   type SortOrder,
 } from '@/services/reference/vocabularies.js';
 import { getRorService } from '@/services/ror/ror-service.js';
+import { CreatorIdentifierSchema, FundingReferenceSchema, fundingLine } from './_attribution.js';
 import { applyCount, countInput, SEARCH_PAGE_CAP } from './_counts.js';
 import {
   blankAsUnset,
@@ -87,6 +90,7 @@ import { withdrawalLine, withdrawalSchema } from './_withdrawal.js';
 
 /** Page numbers reach only this many matches upstream. */
 const PAGE_CEILING = 10_000;
+const resolveInclude = buildResolver(SEARCH_INCLUDES.map((id) => ({ id })));
 
 /** Error options for a message or hint that quotes the cursor "*" for the caller to send back verbatim. */
 const START_CURSOR = { literals: ['*'] };
@@ -237,6 +241,18 @@ function workUrlShares(
     for (const field of set) delete filters[field];
     shares.push({ input, bytes: urlBytes - worksSearchUrlLength({ ...request, filters }) });
   }
+  if (request.facets) {
+    shares.push({
+      input: 'include_facets',
+      bytes: urlBytes - worksSearchUrlLength({ ...request, facets: false }),
+    });
+  }
+  if (request.include) {
+    shares.push({
+      input: 'include',
+      bytes: urlBytes - worksSearchUrlLength({ ...request, include: [] }),
+    });
+  }
   return shares;
 }
 
@@ -299,7 +315,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     {
       reason: 'request_too_long',
       code: JsonRpcErrorCode.ValidationError,
-      when: `The request URL would be longer than the ${num(MAX_URL_CHARS)} bytes DataCite accepts, checked before any request: each non-Latin letter or escaped punctuation mark in text, query, or a name filter takes several bytes, and an affiliation is sent twice.`,
+      when: `The request URL would be longer than the ${num(MAX_URL_CHARS)} bytes DataCite accepts, checked before sending the search: each non-Latin letter or escaped punctuation mark in text, query, or a name filter takes several bytes, and an affiliation is sent twice.`,
       severity: 'notice',
       recovery:
         'Shorten or drop the inputs this error names, largest first; each non-Latin letter or escaped punctuation mark takes several bytes of the request URL, so search a few distinctive words rather than a whole passage.',
@@ -325,7 +341,7 @@ export const searchWorksTool = tool('datacite_search_works', {
 
   input: z.object({
     text: optionalString(z.string().max(MAX_CHARS.query)).describe(
-      'Plain words and phrases, searched literally: query-syntax characters are escaped, so "Climate change: impacts" works. A single DOI in any accepted form (doi.org / dx.doi.org URL, doi:, info:doi/, %2F-encoded, or bare) is normalized to its bare lowercase DOI before escaping; multi-word text stays untouched. Angle brackets are removed; nonblank text with no remaining searchable clause is rejected. Blank text is unset. Terms are ANDed.',
+      'Accent-sensitive plain text. Query syntax is escaped, so "Climate change: impacts" works. Searches whole text alternatives with straight, curly and modifier-letter apostrophes when they fit. For explicit AND use query. A single DOI in any accepted form (doi.org / dx.doi.org URL, doi:, info:doi/, %2F-encoded, or bare) is normalized to its bare lowercase DOI before escaping. Angle brackets are removed. Nonblank text with no searchable clause is rejected. Blank text is unset.',
     ),
     query: optionalString(z.string().max(MAX_CHARS.query)).describe(
       'OpenSearch query-string syntax — field paths (titles.title:"…", creators.name:…, relatedIdentifiers.relationType:…), AND/OR/NOT, ranges, wildcards. Field paths: datacite_list_reference topic query_syntax. ANDed with text and the filters.',
@@ -334,10 +350,10 @@ export const searchWorksTool = tool('datacite_search_works', {
       'resourceTypeGeneral values (any match): dataset, software, computational-notebook, workflow, model, physical-object, … PascalCase accepted. Full list: datacite_list_reference topic resource_types.',
     ),
     creator: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A creator ORCID iD (0000-0002-1825-0097, 16 digits, or an orcid.org URL; checksum verified) or a name — every name token must appear in one creator field.',
+      'A creator ORCID iD (0000-0002-1825-0097, 16 digits, or an orcid.org URL; checksum verified) or an accent-sensitive name. Every name token must appear in one creator field. Includes apostrophe variants when they fit.',
     ),
     affiliation: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A ROR ID (021nxhr62 or a ror.org URL) — matches creator and contributor affiliations — or an affiliation name phrase.',
+      'A ROR ID (021nxhr62 or a ror.org URL) or an accent-sensitive affiliation name phrase. Matches creators and contributors. Includes apostrophe variants when they fit.',
     ),
     affiliation_country: optionalString(
       z
@@ -350,7 +366,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       'Current or formerly assigned ISO 3166 alpha-2 country of a creator or contributor affiliation, plus XK; any case (DE, us). UK aliases to GB with a notice. Unassigned codes, alpha-3 codes and names are rejected.',
     ),
     funder: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A funder ROR ID, a Crossref Funder ID (10.13039/100000001, its doi.org URL, or the bare digits), or a funder name — every name token must appear in one funding reference.',
+      'A funder ROR ID, Crossref Funder ID (10.13039/100000001 or bare digits without a leading zero), or accent-sensitive name. The DOI accepts doi:, info:doi/, %2F for the separator, and HTTP(S) doi.org or dx.doi.org URLs with an optional trailing slash. All name tokens must appear in one funding reference. Includes apostrophe variants when they fit.',
     ),
     include_child_funders: z
       .boolean()
@@ -359,7 +375,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         "Also match the funder's child organizations in ROR. Needs funder as a ROR ID, or a Crossref Funder ID that resolves to exactly one ROR ID; rejected with a funder name or no funder.",
       ),
     subject: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A subject phrase, matched case-insensitively against subject terms.',
+      'An accent-sensitive subject phrase, matched case-insensitively against subject terms. Includes apostrophe variants when they fit.',
     ),
     fields_of_science: optionalArray(
       enumish(FIELD_OF_SCIENCE_IDS, resolveFieldOfScience),
@@ -395,7 +411,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         ),
     ).describe('ISO 639-1 language code of the work, any case (en, de).'),
     place: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A place name, matched anywhere inside deposited place names, so India also matches Indiana. Tried as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized. For one exact, case-sensitive name, use query geoLocations.geoLocationPlace:"Svalbard" instead.',
+      'An accent-sensitive place name, matched anywhere inside deposited place names, so India also matches Indiana. Includes hyphen and en dash variants when they fit. Tried as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized. For one exact, case-sensitive name, use query geoLocations.geoLocationPlace:"Svalbard" instead.',
     ),
     // Strict, as the tool's own input is: a box under other keys (minLon, xmin, West) would otherwise read as all sides unset and search unfiltered.
     bbox: z
@@ -451,11 +467,17 @@ export const searchWorksTool = tool('datacite_search_works', {
     ).describe(
       'Cursor walk over the full result set in registration order: "*" to start, then the nextCursor of the previous page, unchanged, with the same query and filters. Not with page or sort.',
     ),
+    include: optionalArray(
+      enumish(SEARCH_INCLUDES, resolveInclude),
+      SEARCH_INCLUDES.length,
+    ).describe(
+      'Add all fundingReferences and/or creatorIdentifiers (first 100 creators with any ORCID and affiliations) per work. Large pages can be much larger. For remaining creators call datacite_get_work with list "creators" and offset 100.',
+    ),
     include_facets: z
       .boolean()
       .default(false)
       .describe(
-        'Add top facet counts (resource types, years, repositories, providers, affiliations, fields of science, licenses). Adds 2–8 s.',
+        'Add top facet counts (resource types, years, repositories, providers, affiliations, fields of science, licenses). Facet counts can substantially slow the search.',
       ),
   }),
 
@@ -483,6 +505,16 @@ export const searchWorksTool = tool('datacite_search_works', {
                 'First five creator names, as plain text: formatting tags removed, entities decoded once, and DataCite Appendix 3 unknown-value codes expanded.',
               ),
             creatorCount: z.number().describe('Total creators.'),
+            creatorIdentifiers: z
+              .array(CreatorIdentifierSchema)
+              .optional()
+              .describe(
+                'First 100 creators in deposit order, even without identifiers, when requested.',
+              ),
+            fundingReferences: z
+              .array(FundingReferenceSchema)
+              .optional()
+              .describe('All mapped funding references when requested.'),
             withdrawal: withdrawalSchema,
             publicationYear: z.number().optional().describe('Publication year.'),
             resourceTypeGeneral: z
@@ -662,6 +694,23 @@ export const searchWorksTool = tool('datacite_search_works', {
     const filters: WorkSearchFilters = {};
     const applied: AppliedFilters = {};
     const legacyClauses = new Map<number, { filter: keyof AppliedFilters; clause: string }>();
+    const variants = new Map<
+      number,
+      { filter: keyof AppliedFilters | 'text'; clause: string | null }
+    >();
+    const addVariants = (
+      filter: keyof AppliedFilters | 'text',
+      value: string,
+      render: (form: string) => string,
+    ) => {
+      const clause = punctuationClause(
+        value,
+        filter === 'place' ? 'dash' : 'apostrophe',
+        render,
+        MAX_URL_CHARS,
+      );
+      if (clause !== undefined) variants.set(clauses.length, { filter, clause });
+    };
     /** Adds a query clause and echoes it as the filter's applied value. */
     const addClause = (filter: keyof AppliedFilters, clause: string, legacy?: string) => {
       if (legacy !== undefined) legacyClauses.set(clauses.length, { filter, clause: legacy });
@@ -669,12 +718,25 @@ export const searchWorksTool = tool('datacite_search_works', {
       applied[filter] = clause;
     };
     const query = input.query ? singleLine(input.query) : undefined;
-    const text = input.text ? escapeQueryText(normalizeDoi(input.text) ?? input.text) : undefined;
+    const doi = input.text ? normalizeDoi(input.text) : undefined;
+    const text = input.text ? escapeQueryText(doi ?? input.text) : undefined;
     if (input.text !== undefined && text === '') {
       throw ctx.fail('invalid_text', 'text has no searchable literal clause after escaping.');
     }
     if (query) clauses.push(`(${query})`);
-    if (text) clauses.push(`(${text})`);
+    if (text) {
+      if (!doi) addVariants('text', text, (form) => `(${form})`);
+      clauses.push(`(${text})`);
+    }
+    const addPhrase = (
+      filter: 'creator' | 'affiliation' | 'funder' | 'subject',
+      value: string,
+      render: (form: string) => string,
+    ) => {
+      const name = singleLine(value);
+      addVariants(filter, name, render);
+      addClause(filter, render(name));
+    };
 
     if (input.resource_types) {
       filters.resourceTypeIds = [...new Set(input.resource_types)];
@@ -702,7 +764,7 @@ export const searchWorksTool = tool('datacite_search_works', {
           );
         }
         creatorIsName = true;
-        addClause('creator', nameProximityClause('creators.name', input.creator));
+        addPhrase('creator', input.creator, (form) => nameProximityClause('creators.name', form));
       }
     }
 
@@ -721,7 +783,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         }
         addClause('affiliation', affiliationRorClause(ror), affiliationRorClause(ror, true));
       } else {
-        addClause('affiliation', affiliationNameClause(singleLine(input.affiliation)));
+        addPhrase('affiliation', input.affiliation, affiliationNameClause);
       }
     }
 
@@ -743,6 +805,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     }
 
     let funderIsName = false;
+    let priorFunderName: { index: number; clause: string } | undefined;
     if (input.funder) {
       if (looksLikeRor(input.funder)) {
         const ror = normalizeRor(input.funder);
@@ -765,7 +828,7 @@ export const searchWorksTool = tool('datacite_search_works', {
             'funder carries the 10.13039/ prefix but is not a Crossref Funder ID.',
             expected(
               'funder',
-              'a Crossref Funder ID such as 10.13039/100000001 (10.13039/ followed by digits)',
+              'a Crossref Funder ID such as 10.13039/100000001 (digits without a leading zero, bare or after 10.13039/, with trailing slashes only on resolver URLs)',
             ),
           );
         }
@@ -807,12 +870,18 @@ export const searchWorksTool = tool('datacite_search_works', {
             },
           );
         } else {
+          // Wrapped and encoded FundRef inputs once started name walks without an identity.
+          if (envelope && !envelope.f) {
+            priorFunderName = {
+              index: clauses.length,
+              clause: nameProximityClause('fundingReferences.funderName', input.funder),
+            };
+          }
           addClause('funder', funderIdClause(funderId), funderIdClause(funderId, true));
-          notices.push(
-            continuing
-              ? 'This cursor walk retains literal Crossref Funder ID matching; works deposited with a ROR may be omitted.'
-              : 'The Crossref Funder ID could not be resolved to one exact ROR identity; matching its literal deposited identifier only, so works deposited with a ROR may be omitted.',
-          );
+          if (!continuing)
+            notices.push(
+              'The Crossref Funder ID could not be resolved to one exact ROR identity; matching its literal deposited identifier only, so works deposited with a ROR may be omitted.',
+            );
         }
       } else {
         if (!/[\p{L}\p{N}]/u.test(input.funder)) {
@@ -823,7 +892,9 @@ export const searchWorksTool = tool('datacite_search_works', {
           );
         }
         funderIsName = true;
-        addClause('funder', nameProximityClause('fundingReferences.funderName', input.funder));
+        addPhrase('funder', input.funder, (form) =>
+          nameProximityClause('fundingReferences.funderName', form),
+        );
       }
     }
     if (filters.fundedBy) {
@@ -841,7 +912,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     }
 
     if (input.subject) {
-      addClause('subject', `subjects.subject:${phrase(singleLine(input.subject))}`);
+      addPhrase('subject', input.subject, (form) => `subjects.subject:${phrase(form)}`);
     }
 
     if (input.fields_of_science) {
@@ -883,6 +954,8 @@ export const searchWorksTool = tool('datacite_search_works', {
     const place = placeValue ? placeClause(placeValue) : undefined;
     /** The place clause's position, should the request length send it exact below. */
     const placeAt = clauses.length;
+    if (placeValue && place?.match === 'substring')
+      addVariants('place', placeValue, (form) => placeClause(form).clause);
     if (place) addClause('place', place.clause);
 
     // Form clients send every side; all of them blank leaves the box unset.
@@ -980,11 +1053,15 @@ export const searchWorksTool = tool('datacite_search_works', {
       size: limit,
       sort: SORT_ORDERS[sortApplied],
       facets: input.include_facets,
+      ...(input.include && { include: input.include }),
       withGeoLocations: bbox !== undefined,
     };
 
+    const fitsWalk = (q: string, legacy = false) =>
+      worksSearchFits(q, filters, requestFields.withGeoLocations, legacy, input.include);
     /** Compose each revision with the place sizing rule in effect when it issued a cursor. */
-    const buildSearch = (legacy: boolean) => {
+    const buildSearch = (revision: 'expanded' | 'original' | 'legacy', name = false) => {
+      const legacy = revision === 'legacy';
       const queryClauses = [...clauses];
       const appliedFilters = { ...applied };
       if (legacy) {
@@ -993,17 +1070,26 @@ export const searchWorksTool = tool('datacite_search_works', {
           appliedFilters[filter] = clause;
         }
       }
+      if (name && priorFunderName) {
+        queryClauses[priorFunderName.index] = priorFunderName.clause;
+        appliedFilters.funder = priorFunderName.clause;
+      }
       let q = composeQuery(queryClauses);
       let placeExact = place?.match === 'exact';
-      if (
-        placeValue &&
-        place?.match === 'substring' &&
-        !worksSearchFits(q, filters, requestFields.withGeoLocations, legacy)
-      ) {
+      if (placeValue && place?.match === 'substring' && !fitsWalk(q, legacy)) {
         placeExact = true;
         const clause = exactPlaceClause(placeValue);
         queryClauses[placeAt] = clause;
         appliedFilters.place = clause;
+        q = composeQuery(queryClauses);
+      }
+      // Size the original substring first. Expansion alone must never force exact matching.
+      if (revision === 'expanded') {
+        for (const [index, { filter, clause }] of variants) {
+          if (!clause || (filter === 'place' && placeExact)) continue;
+          queryClauses[index] = clause;
+          if (filter !== 'text') appliedFilters[filter] = clause;
+        }
         q = composeQuery(queryClauses);
       }
       const request: WorkSearchRequest = { ...requestFields, query: q };
@@ -1017,16 +1103,48 @@ export const searchWorksTool = tool('datacite_search_works', {
       };
     };
 
-    const current = buildSearch(false);
-    let selected = current;
+    const original = buildSearch('original');
+    if (original.placeExact) variants.delete(placeAt);
+    const expanded =
+      variants.size && ![...variants.values()].some(({ clause }) => clause === null)
+        ? buildSearch('expanded')
+        : undefined;
+    let selected = original;
+    if (expanded) {
+      // Reserve the final ranked page's digits so nextPage never changes the query.
+      const fits = cursorMode
+        ? fitsWalk(expanded.request.query)
+        : worksSearchUrlLength({
+            ...expanded.request,
+            page: { number: Math.floor(PAGE_CEILING / limit) },
+          }) <= MAX_URL_CHARS;
+      if (envelope ? envelope.q === expanded.fingerprint : fits) selected = expanded;
+    }
+    if (priorFunderName && envelope && envelope.q !== selected.fingerprint) {
+      const named = buildSearch('original', true);
+      if (
+        named.fingerprint === envelope.q ||
+        buildSearch('legacy', true).fingerprint === envelope.q
+      ) {
+        selected = named;
+        legacyClauses.delete(priorFunderName.index);
+        funderIdentity = undefined;
+        funderIsName = true;
+        notices.push(
+          'This cursor retains the original funder name search. Start a new walk with cursor "*" to match the Crossref Funder ID.',
+        );
+      }
+    }
+    if (continuing && funderIdentity && !funderIdentity.ror)
+      notices.push(
+        'This cursor walk retains literal Crossref Funder ID matching; works deposited with a ROR may be omitted.',
+      );
     const checkPrevious = envelope
-      ? envelope.q !== current.fingerprint
-      : current.urlBytes > MAX_URL_CHARS ||
-        (cursorMode &&
-          legacyClauses.size > 0 &&
-          !worksSearchFits(current.request.query, filters, requestFields.withGeoLocations));
+      ? envelope.q !== selected.fingerprint
+      : selected.urlBytes > MAX_URL_CHARS ||
+        (cursorMode && legacyClauses.size > 0 && !fitsWalk(selected.request.query));
     if (checkPrevious) {
-      const previous = buildSearch(true);
+      const previous = buildSearch('legacy', funderIsName);
       if (envelope ? envelope.q === previous.fingerprint : previous.urlBytes <= MAX_URL_CHARS) {
         selected = previous;
         if (legacyClauses.size) {
@@ -1044,6 +1162,17 @@ export const searchWorksTool = tool('datacite_search_works', {
       throw cursorMismatch();
     }
     if (placeExact) notices.push(PLACE_EXACT_NOTICE);
+    if (variants.size && selected !== expanded) {
+      const names = [...variants.values()]
+        .filter(({ filter }) => filter !== 'place' || !placeExact)
+        .map(({ filter }) => filter);
+      if (names.length)
+        notices.push(
+          envelope
+            ? `This cursor retains the original spelling for ${names.join(', ')} without punctuation variants. Start a new walk with cursor "*" and shorter inputs to include them.`
+            : `Matching punctuation variants for ${names.join(', ')} would exceed DataCite's URL budget. This search uses the original spelling. Shorten the search to include variants.`,
+        );
+    }
     const effectiveQuery = request.query;
     const cursorFloor = envelope?.c;
     const deliveredBefore = envelope?.n ?? 0;
@@ -1052,7 +1181,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     if (urlBytes > MAX_URL_CHARS) {
       const echoed = {
         ...(query !== undefined && { query: `(${query})` }),
-        ...(text !== undefined && { text: `(${text})` }),
+        ...(text !== undefined && { text: queryClauses[query ? 1 : 0] }),
         ...appliedFilters,
       };
       const shares = workUrlShares(request, queryClauses, echoed);
@@ -1093,7 +1222,7 @@ export const searchWorksTool = tool('datacite_search_works', {
     }
 
     const clients = new Map<string, RawClientResource>((list.included ?? []).map((c) => [c.id, c]));
-    const works = list.data.map((record) => mapWorkRow(record, clients, bbox));
+    const works = list.data.map((record) => mapWorkRow(record, clients, bbox, input.include));
     const crossPaired = works.filter((work) => work.inBbox === false).length;
     if (crossPaired > 0) {
       const one = crossPaired === 1;
@@ -1221,6 +1350,26 @@ export const searchWorksTool = tool('datacite_search_works', {
         `- **Creators (${num(w.creatorCount)}):** ${creators}`,
         `- **Landing page:** ${w.landingUrl === undefined ? 'Not available' : urlLink(w.landingUrl)}`,
       );
+      if (w.creatorIdentifiers) {
+        lines.push(`- **Creator identifiers:**${w.creatorIdentifiers.length ? '' : ' none'}`);
+        for (const c of w.creatorIdentifiers) {
+          const parts = [
+            c.name,
+            c.orcid && `ORCID ${c.orcid}`,
+            ...c.affiliations.map((a) => (a.rorId ? `${a.name} (ROR ${a.rorId})` : a.name)),
+          ];
+          lines.push(`  - ${flattenInline(parts.filter(Boolean).join('; '))}`);
+        }
+        if (w.creatorCount > w.creatorIdentifiers.length) {
+          lines.push(
+            `  - Remaining creators: datacite_get_work with doi ${flattenInline(w.doi)}, list "creators", offset ${w.creatorIdentifiers.length}.`,
+          );
+        }
+      }
+      if (w.fundingReferences) {
+        lines.push(`- **Funding references:**${w.fundingReferences.length ? '' : ' none'}`);
+        for (const f of w.fundingReferences) lines.push(`  - ${fundingLine(f)}`);
+      }
       if (w.inBbox !== undefined) {
         lines.push(
           `- **In bbox:** ${w.inBbox ? 'yes, one of its own deposited locations lies in or intersects the box' : 'no, matched only by pairing coordinates from different deposited locations or polygon vertices'}`,

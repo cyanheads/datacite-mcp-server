@@ -18,6 +18,7 @@ import type {
   RawDoiResource,
   RawGeoLocation,
   RawPublisher,
+  SearchInclude,
 } from './types.js';
 
 /** A non-blank trimmed string, else `undefined`. */
@@ -232,14 +233,34 @@ const clientProvider = (client: RawClientResource | undefined): string | undefin
 
 // ─── Search rows ────────────────────────────────────────────────────────────
 
+function mapFunding(a: RawDoiAttributes) {
+  return (a.fundingReferences ?? []).flatMap((f) => {
+    const funderName = plainText(f.funderName);
+    return funderName
+      ? [
+          {
+            funderName,
+            ...opt('funderIdentifier', text(f.funderIdentifier)),
+            ...opt('funderIdentifierType', text(f.funderIdentifierType)),
+            ...opt('awardNumber', text(f.awardNumber)),
+            ...opt('awardTitle', text(f.awardTitle)),
+            ...opt('awardUri', text(f.awardUri)),
+          },
+        ]
+      : [];
+  });
+}
+
 export interface WorkRow {
   citationCount?: number;
   created?: string;
   creatorCount: number;
+  creatorIdentifiers?: Pick<Person, 'name' | 'orcid' | 'affiliations'>[];
   creators: string[];
   descriptionSnippet?: string;
   doi: string;
   downloadCount?: number;
+  fundingReferences?: ReturnType<typeof mapFunding>;
   /** Set only when the search has a `bbox`: whether one of the work's own locations lies in or intersects it. */
   inBbox?: boolean;
   landingUrl?: string;
@@ -274,11 +295,27 @@ export function mapWorkRow(
   record: RawDoiResource,
   clients: ReadonlyMap<string, RawClientResource>,
   bbox?: Bbox,
+  include?: readonly SearchInclude[],
 ): WorkRow {
   const a = record.attributes;
   const clientId = record.relationships?.client?.data?.id;
   const client = clientId ? clients.get(clientId) : undefined;
-  const creators = (a.creators ?? []).flatMap((c) => resolvePersonNames(c).name ?? []);
+  const creatorIdentifiers: WorkRow['creatorIdentifiers'] = include?.includes('creatorIdentifiers')
+    ? []
+    : undefined;
+  const creators: string[] = [];
+  for (const raw of a.creators ?? []) {
+    if (creatorIdentifiers && creatorIdentifiers.length < RECORD_LIST_CAPS.creators) {
+      const person = mapPerson(raw, false);
+      if (!person) continue;
+      const { name, orcid, affiliations } = person;
+      creatorIdentifiers.push({ name, ...opt('orcid', orcid), affiliations });
+      creators.push(name);
+    } else {
+      const { name } = resolvePersonNames(raw);
+      if (name) creators.push(name);
+    }
+  }
   const descriptions = a.descriptions ?? [];
   const description = plainText(
     (
@@ -296,6 +333,8 @@ export function mapWorkRow(
     ...opt('title', firstTitle(a)),
     creators: creators.slice(0, 5),
     creatorCount: creators.length,
+    ...opt('creatorIdentifiers', creatorIdentifiers),
+    ...(include?.includes('fundingReferences') && { fundingReferences: mapFunding(a) }),
     ...opt('publicationYear', publicationYear(a)),
     ...opt('resourceTypeGeneral', text(a.types?.resourceTypeGeneral)),
     ...opt('resourceType', text(a.types?.resourceType)),
@@ -525,9 +564,21 @@ export function mapWork(
     return items.slice(0, limit);
   };
 
+  // Collect in deposit order during both mappings, before either list is sliced.
+  const supersededBy: Array<{
+    relationType: 'IsObsoletedBy';
+    relatedIdentifier?: string;
+    relatedIdentifierType?: string;
+  }> = [];
   const relatedIdentifiers = (a.relatedIdentifiers ?? []).flatMap((r) => {
     const relationType = text(r.relationType);
     const relatedIdentifier = text(r.relatedIdentifier);
+    if (relationType === 'IsObsoletedBy')
+      supersededBy.push({
+        relationType,
+        ...opt('relatedIdentifier', relatedIdentifier),
+        ...opt('relatedIdentifierType', text(r.relatedIdentifierType)),
+      });
     if (!relationType || !relatedIdentifier) return [];
     return [
       {
@@ -610,24 +661,7 @@ export function mapWork(
           ]
         : [];
     }),
-    fundingReferences: cap(
-      'fundingReferences',
-      (a.fundingReferences ?? []).flatMap((f) => {
-        const funderName = plainText(f.funderName);
-        return funderName
-          ? [
-              {
-                funderName,
-                ...opt('funderIdentifier', text(f.funderIdentifier)),
-                ...opt('funderIdentifierType', text(f.funderIdentifierType)),
-                ...opt('awardNumber', text(f.awardNumber)),
-                ...opt('awardTitle', text(f.awardTitle)),
-                ...opt('awardUri', text(f.awardUri)),
-              },
-            ]
-          : [];
-      }),
-    ),
+    fundingReferences: cap('fundingReferences', mapFunding(a)),
     geoLocations: cap(
       'geoLocations',
       (a.geoLocations ?? []).flatMap(
@@ -665,14 +699,22 @@ export function mapWork(
       (a.relatedItems ?? []).flatMap((item) => {
         const relationType = text(item.relationType);
         if (!relationType) return [];
+        const identifier = text(item.relatedItemIdentifier?.relatedItemIdentifier);
+        const identifierType = text(item.relatedItemIdentifier?.relatedItemIdentifierType);
+        if (relationType === 'IsObsoletedBy')
+          supersededBy.push({
+            relationType,
+            ...opt('relatedIdentifier', identifier),
+            ...opt('relatedIdentifierType', identifierType),
+          });
         const creators = (item.creators ?? []).flatMap((c) => mapPerson(c, false) ?? []);
         const contributors = (item.contributors ?? []).flatMap((c) => mapPerson(c, true) ?? []);
         return [
           {
             relationType,
             ...opt('relatedItemType', text(item.relatedItemType)),
-            ...opt('identifier', text(item.relatedItemIdentifier?.relatedItemIdentifier)),
-            ...opt('identifierType', text(item.relatedItemIdentifier?.relatedItemIdentifierType)),
+            ...opt('identifier', identifier),
+            ...opt('identifierType', identifierType),
             ...opt('title', item.titles?.map((t) => plainTextOrUnknown(t.title)).find(Boolean)),
             ...opt('volume', text(item.volume)),
             ...opt('issue', text(item.issue)),
@@ -689,6 +731,7 @@ export function mapWork(
         ];
       }),
     ),
+    ...(supersededBy.length && { supersededBy }),
     counts: {
       citationCount: count(a.citationCount),
       referenceCount: count(a.referenceCount),

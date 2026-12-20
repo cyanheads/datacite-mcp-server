@@ -249,10 +249,26 @@ describe('slash runs in ORCID and ROR values', () => {
 });
 
 describe('Crossref Funder IDs', () => {
+  it.each(['doi:10.13039/abc', 'info:doi/10.13039/01', 'doi:123', '10.13039%2Fwrong'])(
+    'leaves %j on the name path',
+    (input) => {
+      expect(looksLikeFunderId(input)).toBe(false);
+      expect(normalizeFunderId(input)).toBeUndefined();
+    },
+  );
+  it.each(['10.13039/01', '10.13039/123/'])('rejects malformed bare %j', (input) => {
+    expect(looksLikeFunderId(input)).toBe(true);
+    expect(normalizeFunderId(input)).toBeUndefined();
+  });
   it.each([
     '10.13039/100000001',
     'https://doi.org/10.13039/100000001',
     'http://dx.doi.org/10.13039/100000001',
+    'doi:10.13039/100000001',
+    'INFO:DOI/ 10.13039%2f100000001',
+    '10.13039%2F100000001',
+    'https://doi.org/10.13039/100000001/',
+    'HTTP://DX.DOI.ORG/10.13039%2F100000001///',
     '100000001',
   ])('normalizes %j to 10.13039/<digits>', (input) => {
     expect(looksLikeFunderId(input)).toBe(true);

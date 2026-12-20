@@ -56,12 +56,7 @@ export const resolveResourceType = buildResolver(RESOURCE_TYPE_IDS.map((id) => (
 
 /** Relation-type groups, in display order. */
 export type RelationGroup =
-  | 'versions'
-  | 'parts'
-  | 'citations'
-  | 'derivation'
-  | 'documentation'
-  | 'other';
+  'versions' | 'parts' | 'citations' | 'derivation' | 'documentation' | 'other';
 
 interface RelationTypeEntry {
   group: RelationGroup;

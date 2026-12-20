@@ -61,6 +61,77 @@ const DRYAD_234 = {
   respond: fixtureResponse('datacite/works/record-dryad-234.json'),
 };
 
+describe('supersession assertions', () => {
+  const doi = '10.5555/old';
+  const relationType = 'IsObsoletedBy';
+  const other = { relationType: 'Obsoletes', relatedIdentifier: 'older' };
+  const setup = (attributes: RawDoiAttributes) =>
+    initServices([{ match: dataCite('/dois'), respond: recordPage(doi, attributes) }]);
+  it('keeps inverse and version relations as ordinary relations', async () => {
+    setup({ relatedIdentifiers: [other], relatedItems: [{ relationType: 'IsPreviousVersionOf' }] });
+    const result = await run(doi);
+    expect(output(result)).toMatchObject({
+      relatedIdentifierCounts: { Obsoletes: 1 },
+      relatedItems: [{ relationType: 'IsPreviousVersionOf' }],
+    });
+    expect(output(result)).not.toHaveProperty('supersededBy');
+    expect(contentText(result)).not.toContain('Superseded by');
+  });
+  it('retains every assertion beyond both caps and across section, offset and relation selections', async () => {
+    const replacement = {
+      relationType,
+      relatedIdentifier: '10.5555/replacement',
+      relatedIdentifierType: 'DOI',
+    };
+    setup({
+      relatedIdentifiers: [
+        ...Array.from({ length: 100 }, () => other),
+        replacement,
+        { relationType, relatedIdentifier: '  ' },
+      ],
+      relatedItems: [
+        ...Array.from({ length: 25 }, () => ({ relationType: 'Cites' })),
+        {
+          relationType,
+          relatedItemIdentifier: {
+            relatedItemIdentifier: '1234',
+            relatedItemIdentifierType: 'ISBN',
+          },
+        },
+        { relationType, titles: [{ title: 'not an identifier' }] },
+      ],
+    });
+    for (const selection of [
+      {},
+      { sections: ['creators'] },
+      { relation_types: ['Obsoletes'], offset: 101 },
+      { list: 'relatedItems', offset: 28 },
+    ]) {
+      const result = await runToolContract(getWorkTool, { doi, ...selection });
+      expect(output(result).supersededBy).toEqual([
+        replacement,
+        { relationType },
+        { relationType, relatedIdentifier: '1234', relatedIdentifierType: 'ISBN' },
+        { relationType },
+      ]);
+      const text = contentText(result);
+      expect(text).toContain('Superseded by');
+      expect(text).toContain('IsObsoletedBy');
+      expect(text).toContain('10.5555/replacement (DOI)');
+      expect(text).toContain('1234 (ISBN)');
+      expect(text.match(/identifier unavailable/g)).toHaveLength(2);
+      if (selection.relation_types)
+        expect(output(result)).toMatchObject({
+          relatedIdentifiers: [],
+          relatedIdentifierCounts: { Obsoletes: 100, IsObsoletedBy: 1 },
+          listPage: { total: 100 },
+        });
+      if (selection.list)
+        expect(output(result)).toMatchObject({ relatedItems: [], listPage: { total: 27 } });
+    }
+  });
+});
+
 describe('deposited record metadata', () => {
   const doi = '10.5555/deposited';
   const orcidUrl = 'https://orcid.org/0000-0001-7893-4717';
@@ -1939,6 +2010,7 @@ describe('miss arm', () => {
       const result = await run(doi);
       expect(result.isError).toBeFalsy();
       expect(output(result)).toEqual({ found: false, doi, ...expected });
+      expect(contentText(result)).not.toContain('Superseded by');
       const text = contentText(result);
       expect(text).toContain(`**Not found in DataCite** — ${doi}`);
       expect(text).toContain(`**DOI:** ${doi} · **Found:** false`);

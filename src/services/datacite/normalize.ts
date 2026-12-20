@@ -100,15 +100,21 @@ export function normalizeRor(value: string): string | undefined {
 
 /** Whether `value` is shaped like a Crossref Funder ID (prefixed, URL, or bare digits). */
 export const looksLikeFunderId = (value: string): boolean => {
-  const trimmed = value.trim().replace(DOI_URL_PREFIX_RE, '');
-  return trimmed.startsWith(FUNDER_PREFIX) || /^[1-9]\d*$/.test(trimmed);
+  // Only the original unencoded prefix commits malformed values to invalid_filter.
+  return (
+    value.trim().replace(DOI_URL_PREFIX_RE, '').startsWith(FUNDER_PREFIX) ||
+    normalizeFunderId(value) !== undefined
+  );
 };
 
 /** A Crossref Funder ID as `10.13039/<digits>`, else `undefined`. */
 export function normalizeFunderId(value: string): string | undefined {
-  const trimmed = value.trim().replace(DOI_URL_PREFIX_RE, '');
-  const digits = trimmed.startsWith(FUNDER_PREFIX) ? trimmed.slice(FUNDER_PREFIX.length) : trimmed;
-  return /^[1-9]\d*$/.test(digits) ? `${FUNDER_PREFIX}${digits}` : undefined;
+  const trimmed = value.trim();
+  const path = trimmed.replace(DOI_URL_PREFIX_RE, '');
+  if (/^[1-9]\d*$/.test(path)) return `${FUNDER_PREFIX}${path}`;
+  const written = path === trimmed ? path : trimTrailingSlashes(path);
+  const digits = /^(?:(?:info:doi\/|doi:)\s*)?10\.13039(?:\/|%2f)([1-9]\d*)$/i.exec(written)?.[1];
+  return digits ? `${FUNDER_PREFIX}${digits}` : undefined;
 }
 
 /** An ISO 639-1 code lowercased, else `undefined`. */

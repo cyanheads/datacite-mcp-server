@@ -42,6 +42,7 @@ import type {
   RawDoiResource,
   RawEventList,
   RawRepositoryList,
+  SearchInclude,
 } from './types.js';
 
 const BASE_URL = 'https://api.datacite.org';
@@ -113,6 +114,7 @@ export interface WorkSearchRequest {
   callerQuery: boolean;
   facets: boolean;
   filters: WorkSearchFilters;
+  include?: readonly SearchInclude[];
   page: { cursor: string } | { number: number };
   query: string;
   size: number;
@@ -227,10 +229,10 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>, legacy 
     ['disable-facets', request.facets ? 'false' : undefined],
     [
       'fields[dois]',
-      `${SEARCH_FIELDS}${legacy ? '' : ',dates'}${request.withGeoLocations ? ',geoLocations' : ''}`,
+      `${SEARCH_FIELDS}${legacy ? '' : ',dates'}${request.withGeoLocations ? ',geoLocations' : ''}${request.include?.includes('fundingReferences') ? ',fundingReferences' : ''}`,
     ],
     ['include', 'client'],
-    ['affiliation', legacy ? 'true' : undefined],
+    ['affiliation', legacy || request.include?.includes('creatorIdentifiers') ? 'true' : undefined],
     ['publisher', 'true'],
   ]);
 }
@@ -240,9 +242,8 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>, legacy 
  * {@link MAX_URL_CHARS}: the URL is measured at the longest sort, a four-digit
  * page size (DataCite serves at most 1,000 rows), facets on, and a cursor token of
  * {@link CURSOR_TOKEN_ALLOWANCE} characters, with `geoLocations` in `fields[dois]`
- * when `withGeoLocations` says the request carries it. It reads only what a work
- * cursor fingerprints (the `bbox` that sets `withGeoLocations` rides in `query`),
- * so every page of a walk gets the same answer. Legacy sizing reconstructs the
+ * when `withGeoLocations` says the request carries it. Requested attribution
+ * also counts toward the URL. Legacy sizing reconstructs the
  * fieldset and affiliation flag that previous releases used for place selection.
  */
 export const worksSearchFits = (
@@ -250,6 +251,7 @@ export const worksSearchFits = (
   filters: WorkSearchFilters,
   withGeoLocations = false,
   legacy = false,
+  include?: readonly SearchInclude[],
 ): boolean =>
   worksSearchUrl(
     {
@@ -260,6 +262,7 @@ export const worksSearchFits = (
       facets: true,
       page: { cursor: 'x'.repeat(CURSOR_TOKEN_ALLOWANCE) },
       withGeoLocations,
+      ...(include && { include }),
     },
     legacy,
   ).length <= MAX_URL_CHARS;
@@ -337,7 +340,7 @@ export function requestTooLong(
   const size = grouped(urlBytes);
   const named = inputs.map((share) => `\`${share.input}\` (${grouped(share.bytes)} bytes)`);
   return {
-    message: `This ${subject} would send DataCite ${article(size)} ${size}-byte request URL; DataCite refuses URLs over ${grouped(MAX_URL_CHARS)} bytes. ${SHARES_LEAD[subject]} ${named.join(', ')}.`,
+    message: `This ${subject} would send DataCite ${article(size)} ${size}-byte request URL; DataCite refuses URLs over ${grouped(MAX_URL_CHARS)} bytes. ${inputs.some(({ input }) => input === 'include_facets' || input === 'include') ? 'Shorten or drop' : SHARES_LEAD[subject]} ${named.join(', ')}.`,
     data: { urlBytes, maxUrlBytes: MAX_URL_CHARS, inputs },
   };
 }

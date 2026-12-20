@@ -344,7 +344,7 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
             value: 'Crossref Funder ID',
             label: '10.13039/100000001',
             description:
-              'Also its doi.org URL forms, or the bare digits (not starting with 0), which become 10.13039/<digits>.',
+              'Use digits without a leading zero, bare or after 10.13039/. The DOI accepts doi: or info:doi/ prefixes, %2F for the separator, and HTTP(S) doi.org or dx.doi.org URLs with an optional trailing slash.',
           },
           {
             value: 'Country',

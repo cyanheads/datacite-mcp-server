@@ -4,7 +4,7 @@ description: Use with datacite_* tools to attribute research outputs, find datas
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -20,9 +20,10 @@ Use DataCite for deposited metadata about datasets, software, and other research
 
 ## Gates
 
-- Before attributing a result to a person or funder, inspect its creators or funding references with `datacite_get_work`, passing `sections` (`creators`, `fundingReferences`) to skip long descriptions. Name searches match inside one creator or one funding reference, so they do not join tokens from two co-authors, but a different person or funder with the same name still matches; a search hit alone does not establish identity. Prefer a verified identifier when available.
+- Before attributing a result, verify the person’s ORCID or the funder and award on the same work. Name proximity keeps tokens within a creator or funding reference, but two people or funders can share a name. An affiliation match can come from a contributor. Check `contributors` in `datacite_get_work` when the creators do not account for it.
 - Before reporting a work absent, distinguish an empty search from a DOI lookup's miss classification. A nonpublic record, another agency's DOI, and an unanswered agency lookup do not establish nonexistence.
 - Before reusing a findable work, check `withdrawal` on the search row or the DOI lookup, including when `sections` excludes `dates`. Its presence means the deposit marks the work as withdrawn. `withdrawal.dates` keeps usable dates in deposit order, including repeats. An empty array means the deposit marks a withdrawal without a usable date.
+- Before citing a work as current, check `supersededBy` in `datacite_get_work` even if the search row has no withdrawal. Inspect each replacement DOI. When the deposit names no identifier, report that the work was superseded and the replacement is unknown. A version link alone does not establish supersession.
 - Before calling a relation inventory complete, inspect coverage, hydration state, and notices. Reverse metadata, Event Data, node counts, and edges can each be incomplete; increasing the node allowance does not remove every source limit. When reverse records go unread, the notice names the `datacite_search_works` query that lists matching records, unless that query is over 2,000 characters or its search would pass DataCite's URL limit; run it to read the rest. Under `relation_types`, `reverseMetadata.total` and `secondHop.total` are upstream match-count upper bounds and that suggested `datacite_search_works` query can return non-paired matches because DataCite indexes `relatedIdentifiers` and `relatedItems` flat (edges returned by `datacite_trace_relations` remain pair-verified client-side). Pass `relation_types: ["HasPart", "IsPartOf"]` to also read Event Data part links when a work reports parts without deposited related identifiers.
 - Read each edge as an assertion by its `from` node. Metadata and reverse-metadata sources can be two routes to the same assertion, not independent corroboration.
 - Before treating a zero-hit syntax query as evidence of absence, check its field paths with `datacite_list_reference`. Unknown fields can return zero without an error; use literal text search when field syntax is unnecessary.
@@ -39,7 +40,7 @@ Resolve the intended identity or repository scope, discover candidate works, ins
 
 **Repository inventory.** Resolve the account before searching its works. To identify repositories holding works on a topic, start with work-search facets, then inspect the returned repository IDs. Repository registry subjects describe the repository; they do not count matching works. Facets show top values, so do not present them as an exhaustive repository ranking.
 
-**Researcher, institution, or funder inventory.** Establish the intended identity, search with its verified identifier when possible, and inspect candidate creators, affiliations, or funding references before attributing outputs. If only name evidence is available, describe that limitation instead of presenting an exact identity inventory.
+**Researcher, institution, or funder inventory.** Start with a verified identifier when possible. Request `include: ["fundingReferences", "creatorIdentifiers"]` in `datacite_search_works` to check awards and creator affiliations across a page. Use smaller pages for large records. When `creatorCount` exceeds 100, pass that row’s DOI to `datacite_get_work` with `list: "creators", offset: 100` and follow `listPage.nextOffset`. Report name-only matches separately from verified identities.
 
 **Data behind an article.** Start `datacite_trace_relations` from the article DOI even if `datacite_get_work` reports another registration agency. Inspect the relation types and asserting sides, then open the DataCite candidates to establish what each output contains. When a record's related identifiers are capped, `datacite_get_work` with `relation_types` pages the identifiers of one relation type, up to 100 per call. Report the links found and their coverage; an empty trace cannot establish that an article has no associated data.
 

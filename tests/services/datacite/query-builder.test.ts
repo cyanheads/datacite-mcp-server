@@ -26,6 +26,7 @@ import {
   phrase,
   placeClause,
   providerIdsClause,
+  punctuationClause,
   reverseRelationQuery,
   singleLine,
   stableHash,
@@ -46,6 +47,25 @@ import {
   requestUrl,
   teardownServices,
 } from '../../helpers/harness.js';
+
+describe('punctuationClause', () => {
+  it('varies each position independently in stable order', () => {
+    expect(punctuationClause('a–b-c', 'dash', phrase, 100)).toBe(
+      '("a-b-c" OR "a-b–c" OR "a–b-c" OR "a–b–c")',
+    );
+    const alternatives = punctuationClause("D’Art'ois", 'apostrophe', phrase, 1000);
+    expect(alternatives?.split(' OR ')).toHaveLength(16);
+    expect(alternatives).toContain('"DʼArt‘ois"');
+  });
+  it('avoids rendering unchanged and over-budget inputs', () => {
+    const unexpected = () => {
+      throw new Error('unexpected render');
+    };
+    expect(punctuationClause('a-b', 'apostrophe', unexpected, 100)).toBeUndefined();
+    expect(punctuationClause('a’b', 'apostrophe', unexpected, 11)).toBeNull();
+    expect(punctuationClause('ʼ'.repeat(5000), 'apostrophe', unexpected, 8201)).toBeNull();
+  });
+});
 
 describe('escapeQueryText', () => {
   it('escapes the colon that would otherwise turn a word into a field name', () => {

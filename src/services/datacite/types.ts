@@ -5,6 +5,10 @@
  * @module services/datacite/types
  */
 
+/** Optional per-row projections for a DOI search. */
+export const SEARCH_INCLUDES = ['fundingReferences', 'creatorIdentifiers'] as const;
+export type SearchInclude = (typeof SEARCH_INCLUDES)[number];
+
 export interface RawNameIdentifier {
   nameIdentifier?: string | null;
   nameIdentifierScheme?: string | null;

@@ -31,9 +31,7 @@ const AnswerSchema = z.object({
  * that is not JSON), which is never cached, so the next lookup asks again.
  */
 export type FunderResolution =
-  | { status: 'resolved'; ror: string }
-  | { status: 'unmatched' }
-  | { status: 'unavailable' };
+  { status: 'resolved'; ror: string } | { status: 'unmatched' } | { status: 'unavailable' };
 
 /** Injectable network and pacing boundaries for the ROR lookup. */
 export interface RorServiceOptions {
