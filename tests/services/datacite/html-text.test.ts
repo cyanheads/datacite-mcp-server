@@ -14,6 +14,20 @@ import {
 import { fixtureText } from '../../helpers/fixtures.js';
 
 describe('htmlToText', () => {
+  it('keeps literal JATS examples, other namespaces, unknown elements and comparisons', () => {
+    const raw = '<m:p>T < 5 and p > 0</m:p> <jats:unknown/> <jats:p-extra> &lt;jats:p&gt;&amp;lt;';
+    const visible = '<m:p>T < 5 and p > 0</m:p> <jats:unknown/> <jats:p-extra> <jats:p>&lt;';
+    expect(htmlToText(raw)).toBe(visible);
+    expect(htmlToDescriptionBlocks(raw)).toEqual([{ kind: 'text', text: visible }]);
+  });
+
+  it('applies block and inline rules to JATS local names before a single decode', () => {
+    const raw =
+      '<jats:p id="p1">H<jats:sub>2</jats:sub>O &amp;lt;</jats:p><jats:p>B<jats:br/>C\n    </jats:p>';
+    expect(htmlToText(raw)).toBe('H2O &lt; B C');
+    expect(htmlToDescriptionBlocks(raw)).toEqual([{ kind: 'text', text: 'H2O &lt;\n\nB\nC' }]);
+  });
+
   it('decodes semicolon-terminated WHATWG names exactly once with case-sensitive lookup', () => {
     const value =
       '&beta;&alpha;&deg;&plusmn;&eacute;&frac12;&NotEqualTilde;&Afr; &AMP; &Beta; &BETA; &amp;beta; &bogus; &constructor; &beta';

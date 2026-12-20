@@ -87,7 +87,7 @@ const BLOCK_TAGS = new Set([
 ]);
 
 const tagName = (body: string): string | undefined =>
-  /^\/?([a-z][a-z0-9]*)(?=[\s/]|$)/i.exec(body)?.[1]?.toLowerCase();
+  /^\/?(?:jats:)?([a-z][a-z0-9]*)(?=[\s/]|$)/i.exec(body)?.[1]?.toLowerCase();
 
 /** A character reference the text conversions decode: named, decimal, or hex, `;`-terminated. */
 const REFERENCE = /&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]*);/gi;
