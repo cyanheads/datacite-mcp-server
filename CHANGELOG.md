@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.2.7](changelog/0.2.x/0.2.7.md) — 2026-12-28
+
+Cap work sizes and content URLs with list paging, add opt-in over-time metrics and provider, certificate, and issued-date search fields, and preserve partial traces while fixing search timeouts and punctuated repository queries.
+
 ## [0.2.6](changelog/0.2.x/0.2.6.md) — 2026-12-20
 
 DataCite search results can include grant details and creator identifiers, and work records flag superseded DOIs across section selections.

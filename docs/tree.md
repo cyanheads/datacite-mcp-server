@@ -1,6 +1,6 @@
 # datacite-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 22:12:59
+Generated on: 2026-12-28 15:00:03
 
 ```text
 datacite-mcp-server/
@@ -133,7 +133,6 @@ datacite-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -173,7 +172,6 @@ datacite-mcp-server/
 │   │   ├── doi-ra/
 │   │   │   └── doi-ra-service.ts
 │   │   ├── http/
-│   │   │   ├── ttl-cache.ts
 │   │   │   └── upstream-client.ts
 │   │   ├── reference/
 │   │   │   ├── citation.ts
@@ -219,6 +217,7 @@ datacite-mcp-server/
 │   │   │   │   ├── events-dryad-8515.json
 │   │   │   │   ├── hydrate-dryad-234-gbif-hnhrg3.json
 │   │   │   │   ├── hydrate-linking-copies.json
+│   │   │   │   ├── pangaea-867991.json
 │   │   │   │   ├── reverse-ppat-1000446.json
 │   │   │   │   └── root-dryad-8515.json
 │   │   │   ├── repositories/
@@ -283,7 +282,6 @@ datacite-mcp-server/
 │   │   ├── doi-ra/
 │   │   │   └── doi-ra-service.test.ts
 │   │   ├── http/
-│   │   │   ├── ttl-cache.test.ts
 │   │   │   └── upstream-client.test.ts
 │   │   ├── reference/
 │   │   │   └── query-syntax.test.ts
