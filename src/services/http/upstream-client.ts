@@ -16,12 +16,12 @@ import {
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
+  BoundedCache,
   defaultIsTransient,
   httpErrorFromResponse,
   type Pacer,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
-import type { TtlCache } from './ttl-cache.js';
 
 /** Total budget for every upstream request one tool call makes (inside a 60 s client timeout). */
 export const CALL_DEADLINE_MS = 45_000;
@@ -55,15 +55,47 @@ export interface CachedResponse {
   status: number;
 }
 
+/** A settled upstream answer stored in {@link ResponseCache} alongside its TTL. */
+export interface CachedEntry extends CachedResponse {
+  ttlMs: number;
+}
+
+/** Shared in-process response cache backed by the framework's {@link BoundedCache}. */
+export type ResponseCache = BoundedCache<CachedEntry>;
+
+/** Construction options for {@link createResponseCache}. */
+export interface ResponseCacheOptions {
+  /** Total bytes kept before least-recently-used entries are evicted. Default 50,000,000. */
+  maxBytes?: number;
+  /** Maximum entries kept at once. Default 500. */
+  maxEntries?: number;
+  /** Clock in epoch milliseconds. Default `Date.now`. */
+  now?: () => number;
+}
+
+/** Creates a bounded LRU/TTL response cache for public upstream answers. */
+export function createResponseCache(options: ResponseCacheOptions = {}): ResponseCache {
+  return new BoundedCache<CachedEntry>({
+    name: 'datacite-responses',
+    maxBytes: options.maxBytes ?? 50_000_000,
+    maxEntries: options.maxEntries ?? 500,
+    sizeOf: (entry) => entry.bytes,
+    ttlMs: (entry) => entry.ttlMs,
+    ...(options.now && { now: options.now }),
+  });
+}
+
 /** One GET issued through {@link UpstreamClient.get}. */
 export interface UpstreamRequest {
   /** Statuses that are results rather than errors (e.g. `[200]`, or `[200, 204, 404]` for negotiation). */
   acceptStatuses: readonly number[];
   /** Attempts before a transient failure surfaces. Default 3; 1 for a best-effort read. */
   attempts?: number;
+  /** Ceiling on a single attempt in milliseconds. Default {@link ATTEMPT_TIMEOUT_MS}. */
+  attemptTimeoutMs?: number;
   /** The largest answer, in {@link CachedResponse.bytes}, the cache keeps. Default 1,000,000. */
   maxCachedBytes?: number;
-  /** Log label. */
+  /** Caller-facing upstream operation label used in logs and retry messages. */
   operation: string;
   /** Cancels this request alone, queued or in flight, beside the call's own signal. */
   signal?: AbortSignal;
@@ -81,7 +113,7 @@ export interface CooldownPolicy {
 
 /** Construction options for {@link UpstreamClient}. */
 export interface UpstreamClientOptions {
-  cache: TtlCache<CachedResponse>;
+  cache: ResponseCache;
   cooldown: CooldownPolicy;
   fetch: typeof globalThis.fetch;
   pacer: Pacer;
@@ -206,20 +238,24 @@ export class UpstreamClient {
 
     const remainingMs = deadlineFor(ctx) - Date.now();
     if (remainingMs <= 0) {
-      throw timeout(`The ${CALL_DEADLINE_MS / 1000} s budget for ${service} requests ran out.`);
+      throw timeout(`The ${CALL_DEADLINE_MS / 1000} s budget for ${service} requests ran out.`, {
+        retryAttempts: 0,
+        deadlineMs: CALL_DEADLINE_MS,
+      });
     }
 
+    const attemptTimeoutMs = request.attemptTimeoutMs ?? ATTEMPT_TIMEOUT_MS;
     try {
       return await withRetry(
         async (attempt) => {
           const response = await this.options.pacer.run(
             (signal) =>
-              this.fetchOnce(request, signal, Math.min(ATTEMPT_TIMEOUT_MS, attempt.remainingMs)),
+              this.fetchOnce(request, signal, Math.min(attemptTimeoutMs, attempt.remainingMs)),
             { signal: attempt.signal, maxWaitMs: attempt.remainingMs },
           );
           const parsed = parse(response);
           if (response.bytes <= (request.maxCachedBytes ?? MAX_CACHED_BYTES)) {
-            cache.set(request.url, response, request.ttlMs(response.status), response.bytes);
+            cache.set(request.url, { ...response, ttlMs: request.ttlMs(response.status) });
           }
           ctx.log.debug(`${service} request`, {
             operation: request.operation,

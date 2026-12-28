@@ -180,6 +180,7 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
           'Pass the id or the label (a "FOS:" prefix is accepted) as fields_of_science on datacite_search_works or field_of_science on datacite_search_repositories.',
           'Work search matches the "FOS: <label>" subjects DataCite derives, as analyzed phrases, so one field covers its label with or without an Oxford comma and each listed spelling variant.',
           'An area id (natural_sciences, humanities, …) matches records tagged with the area itself; it does not expand to the fields under it.',
+          'Under 10% of DataCite works carry a Fields of Science subject; text or subject on datacite_search_works reaches the others.',
         ],
       };
     case 'licenses':
@@ -209,7 +210,11 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
           value,
           description: CERTIFICATE_DESCRIPTIONS[value],
         })),
-        notes: ['The certificates filter of datacite_search_repositories.', ENUM_INPUT_NOTE],
+        notes: [
+          'The certificates filter of datacite_search_works and datacite_search_repositories.',
+          'Few DataCite accounts list a certificate, so an unlisted repository is not necessarily uncertified.',
+          ENUM_INPUT_NOTE,
+        ],
       };
     case 'software_platforms':
       return {
@@ -247,7 +252,7 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
         entries: VERIFIED_QUERY_FIELDS.map(({ value, description }) => ({ value, description })),
         notes: [
           'query takes OpenSearch query-string syntax: field:value, field:"exact phrase", AND / OR / NOT (uppercase), parentheses, ranges field:[a TO b], and wildcards (* ?).',
-          'Reserved characters + - = && || > < ! ( ) { } [ ] ^ " ~ * ? : \\ must be escaped with a backslash to be searched literally. Leave / bare (10.5061/dryad.234): DataCite escapes it itself, and a pre-escaped \\/ fails as a syntax error.',
+          'Reserved characters + - = && || > < ! ( ) { } [ ] ^ " ~ * ? : \\ must be escaped with a backslash to be searched literally. In datacite_search_works (/dois), leave / bare (10.5061/dryad.234): DataCite escapes it itself, and a pre-escaped \\/ fails as a syntax error. In datacite_search_repositories (/repositories), / is regex syntax (/.../) and a literal slash must be escaped as \\/.',
           'The colon trap: "Climate change: impacts" reads change as a field name and silently returns zero. Put plain words in text instead — it escapes every reserved character and cannot produce a syntax error.',
           'A field that does not exist matches nothing rather than failing, so a misspelled field returns zero hits.',
         ],
@@ -350,9 +355,14 @@ export function getReferenceTopic(topic: ReferenceTopic): ReferenceContent {
             value: 'Country',
             label: 'DE',
             description:
-              'Current or formerly assigned ISO 3166 alpha-2, plus XK; any case. UK aliases to GB with a notice. Unassigned codes, alpha-3 codes and names are rejected.',
+              'Current or formerly assigned ISO 3166 alpha-2, plus XK; any case. UK aliases to GB with a notice. Unassigned codes, alpha-3 codes and names are rejected. affiliation_country matches mostly works whose affiliation carries an identifier such as a ROR ID; affiliation by name reaches the others.',
           },
-          { value: 'Language', label: 'en', description: 'ISO 639-1, any case.' },
+          {
+            value: 'Language',
+            label: 'en',
+            description:
+              'ISO 639-1, any case. Matches only works that deposit a language (roughly half do not); omit language unless language itself is the question.',
+          },
           {
             value: 'Repository ID',
             label: 'dryad.dryad',

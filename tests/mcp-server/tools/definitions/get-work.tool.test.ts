@@ -12,6 +12,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getWorkTool } from '@/mcp-server/tools/definitions/get-work.tool.js';
+import { getDataCiteService } from '@/services/datacite/datacite-service.js';
 import { RECORD_LIST_CAPS, type RecordList } from '@/services/datacite/mappers.js';
 import type { RawDoiAttributes, RawDoiList, RawDoiResource } from '@/services/datacite/types.js';
 import {
@@ -31,6 +32,7 @@ import {
   json,
   OTHER_LINE_BREAKS,
   requestUrl,
+  requestUrls,
   structured,
   type ToolResultLike,
   teardownServices,
@@ -39,6 +41,7 @@ import {
 import { commonmark, markdownText } from '../../../helpers/markdown.js';
 
 type Output = z.infer<typeof getWorkTool.output> & {
+  notice?: string;
   truncatedLists?: Array<{ field: string; shown: number; total: number; nextOffset: number }>;
 };
 
@@ -355,9 +358,17 @@ describe('deposited record metadata', () => {
   });
 });
 
+const rawListField = (list: RecordList): keyof RawDoiAttributes =>
+  list === 'contentUrls' ? 'contentUrl' : list;
+
+const invalidListEntry = (list: RecordList) =>
+  list === 'contentUrls' || list === 'sizes' ? '  ' : {};
+
 const listEntry = (list: RecordList, i: number) => {
   const label = `${list}-${i}`;
   switch (list) {
+    case 'contentUrls':
+      return `https://example.org/${label}`;
     case 'creators':
     case 'contributors':
       return { name: label, affiliation: [{ name: `Affiliation ${i}` }] };
@@ -371,6 +382,8 @@ const listEntry = (list: RecordList, i: number) => {
       return { funderName: label, awardNumber: `Award ${i}` };
     case 'geoLocations':
       return { geoLocationPlace: label };
+    case 'sizes':
+      return label;
   }
 };
 
@@ -467,11 +480,11 @@ describe('selected record lists', () => {
     async (list, cap) => {
       const attributes = Object.fromEntries(
         Object.entries(RECORD_LIST_CAPS).map(([field, limit]) => [
-          field,
+          rawListField(field as RecordList),
           [
-            {},
+            invalidListEntry(field as RecordList),
             ...Array.from({ length: limit * 2 + 3 }, (_, i) => listEntry(field as RecordList, i)),
-            {},
+            invalidListEntry(field as RecordList),
           ],
         ]),
       );
@@ -529,7 +542,7 @@ describe('selected record lists', () => {
         {
           match: dataCite('/dois'),
           respond: recordPage('10.5555/exact', {
-            [list]: Array.from({ length: cap }, (_, i) => listEntry(list, i)),
+            [rawListField(list)]: Array.from({ length: cap }, (_, i) => listEntry(list, i)),
           }),
         },
       ]);
@@ -1381,6 +1394,7 @@ describe('found arm', () => {
       metadataLicense: 'CC0-1.0',
       sizes: [],
       formats: [],
+      formatCounts: {},
       alternateIdentifiers: [],
       relatedIdentifiers: [],
       relatedIdentifierCounts: {},
@@ -1416,6 +1430,88 @@ describe('found arm', () => {
     ]) {
       expect(text).not.toContain(absent);
     }
+  });
+
+  it('characterizes <=100 contentUrls, small sizes, and unique formats across full and sections calls (10.57761/n5v8-0v21 shape)', async () => {
+    const doi = '10.57761/n5v8-0v21';
+    const contentUrl = [
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/n4a9-6pnyb6m8x?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/rscp-96kmeddcq?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/gnen-64xyjk2m5?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/xxp7-es896a0kj?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/9ww5-bgye76gjy?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/3fz0-b283m8529?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/ghvk-c3drx4tjy?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/hrm0-5x09gqy2y?v=3.1',
+      'https://stanfordphs.redivis.com/datasets/96hs-egqe74693/tables/syat-2wssam0hq?v=3.1',
+    ];
+    const sizes = [
+      '10780461864274 bytes',
+      '9 tables',
+      '240 variables',
+      '32183633541 records',
+      '0 files',
+    ];
+    const formats = [
+      'text/csv',
+      'application/jsonl',
+      'application/x-avro',
+      'application/x-parquet',
+      'application/x-sas-data',
+      'application/x-stata-dta',
+      'application/x-spss-sav',
+      'application/vnd.apache.arrow.stream',
+    ];
+    const landingUrl = 'https://stanfordphs.redivis.com/datasets/96hs-egqe74693?v=3.1';
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          titles: [{ title: 'MarketScan Commercial Database (2025 Version)' }],
+          url: landingUrl,
+          contentUrl,
+          creators: [{ name: 'Stanford Center for Population Health Sciences' }],
+          sizes,
+          formats,
+        }),
+      },
+    ]);
+    const full = await run(doi);
+    const fullOut = output(full);
+    expect(fullOut).toMatchObject({
+      found: true,
+      doi,
+      doiUrl: `https://doi.org/${doi}`,
+      landingUrl,
+      contentUrls: contentUrl,
+      sizes,
+      formats,
+    });
+    expect(fullOut).not.toHaveProperty('truncatedLists');
+    const fullText = contentText(full);
+    expect(fullText).toContain(`**Resolver:** [https://doi.org/${doi}](<https://doi.org/${doi}>)`);
+    expect(fullText).toContain(`**Landing page:** [${landingUrl}](<${landingUrl}>)`);
+    expect(fullText).toContain(
+      `**Content URLs:** ${contentUrl.map((u) => `[${u}](<${u}>)`).join(', ')}`,
+    );
+    expect(fullText).toContain(`**Sizes:** ${sizes.join(', ')}`);
+    for (const format of formats) expect(fullText).toContain(format);
+
+    const creatorsOnly = await runToolContract(getWorkTool, { doi, sections: ['creators'] });
+    const secOut = output(creatorsOnly);
+    expect(secOut).toMatchObject({
+      found: true,
+      doi,
+      doiUrl: `https://doi.org/${doi}`,
+      landingUrl,
+      contentUrls: contentUrl,
+      sections: ['creators'],
+    });
+    expect(secOut).not.toHaveProperty('sizes');
+    expect(secOut).not.toHaveProperty('formats');
+    expect(secOut).not.toHaveProperty('truncatedLists');
+    expect(contentText(creatorsOnly)).toContain('**Content URLs:**');
+    expect(http.calls).toHaveLength(1);
   });
 
   it('flattens depositor text in every inline slot, blockquotes descriptions, and keeps structuredContent verbatim', async () => {
@@ -1758,7 +1854,11 @@ describe('sections', () => {
     'relatedItems',
   ] as const;
   const fieldsOf = (section: string) =>
-    section === 'relatedIdentifiers' ? [section, 'relatedIdentifierCounts'] : [section];
+    section === 'relatedIdentifiers'
+      ? [section, 'relatedIdentifierCounts']
+      : section === 'formats'
+        ? [section, 'formatCounts']
+        : [section];
   /** `out` without the output fields of every group not in `kept`. */
   const withGroups = (out: Output, kept: readonly string[]) => {
     const hidden = new Set(SECTIONS.filter((s) => !kept.includes(s)).flatMap(fieldsOf));
@@ -1943,6 +2043,390 @@ describe('sections', () => {
     expect(selected.structuredContent).toEqual(plain.structuredContent);
     expect(contentText(selected)).toBe(contentText(plain));
     expect(output(selected)).toMatchObject({ found: false, missReason: 'other_agency' });
+  });
+});
+
+describe('sizes, formats, and contentUrls caps and paging (#77, #80)', () => {
+  const call = (input: Record<string, unknown>) =>
+    runToolContract(getWorkTool, input as z.input<typeof getWorkTool.input>);
+
+  it('deduplicates formats with counts, caps sizes at 100, and gates both under sections (10.25625/pvfzce, 10.7910/dvn/2rt5jc, 10.7910/dvn/zhqz1r)', async () => {
+    const pvfzceSizes = Array.from({ length: 632 }, (_, i) => `${1_000_000 + i}`);
+    const pvfzceFormats = Array.from({ length: 632 }, () => 'text/csv');
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.25625/pvfzce', {
+          titles: [{ title: 'GEOROC Compilation: Convergent Margins' }],
+          creators: [{ name: 'DIGIS Team' }],
+          sizes: pvfzceSizes,
+          formats: pvfzceFormats,
+        }),
+      },
+    ]);
+
+    const sf = await call({ doi: '10.25625/pvfzce', sections: ['sizes', 'formats'] });
+    const sfOut = output(sf);
+    expect(sfOut.sizes).toEqual(pvfzceSizes.slice(0, 100));
+    expect(sfOut.formats).toEqual(['text/csv']);
+    expect(sfOut.formatCounts).toEqual({ 'text/csv': 632 });
+    expect(sfOut.truncatedLists).toEqual([
+      { field: 'sizes', shown: 100, total: 632, nextOffset: 100 },
+    ]);
+    expect(contentText(sf)).toContain('**Formats:** text/csv (632)');
+    expect(contentText(sf)).toContain(
+      'sizes: 100 of 632; continue datacite_get_work with the same doi, list: "sizes", offset: 100',
+    );
+
+    const creatorsOnly = await call({ doi: '10.25625/pvfzce', sections: ['creators'] });
+    const creatorsOut = output(creatorsOnly);
+    expect(creatorsOut).not.toHaveProperty('sizes');
+    expect(creatorsOut).not.toHaveProperty('formats');
+    expect(creatorsOut).not.toHaveProperty('formatCounts');
+    expect(creatorsOut).not.toHaveProperty('truncatedLists');
+    expect(contentText(creatorsOnly)).not.toContain('Truncated lists');
+    expect(contentText(creatorsOnly)).not.toContain('## Sizes and formats');
+
+    const formatsOnly = await call({ doi: '10.25625/pvfzce', sections: ['formats'] });
+    const formatsOut = output(formatsOnly);
+    expect(formatsOut.formats).toEqual(['text/csv']);
+    expect(formatsOut.formatCounts).toEqual({ 'text/csv': 632 });
+    expect(formatsOut).not.toHaveProperty('sizes');
+    expect(formatsOut).not.toHaveProperty('truncatedLists');
+
+    const sizesOnly = await call({ doi: '10.25625/pvfzce', sections: ['sizes'] });
+    const sizesOut = output(sizesOnly);
+    expect(sizesOut.sizes).toHaveLength(100);
+    expect(sizesOut.truncatedLists).toEqual([
+      { field: 'sizes', shown: 100, total: 632, nextOffset: 100 },
+    ]);
+    expect(sizesOut).not.toHaveProperty('formats');
+    expect(sizesOut).not.toHaveProperty('formatCounts');
+    expect(http.calls).toHaveLength(1);
+
+    teardownServices();
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.7910/dvn/2rt5jc', {
+          sizes: Array.from({ length: 854 }, (_, i) => `${i}`),
+          formats: [
+            ...Array.from({ length: 323 }, () => 'application/octet-stream'),
+            ...Array.from({ length: 530 }, () => 'image/bmp'),
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          ],
+        }),
+      },
+    ]);
+    const dvn2 = await run('10.7910/dvn/2rt5jc');
+    expect(output(dvn2).formats).toEqual([
+      'application/octet-stream',
+      'image/bmp',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ]);
+    expect(output(dvn2).formatCounts).toEqual({
+      'application/octet-stream': 323,
+      'image/bmp': 530,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 1,
+    });
+    expect(contentText(dvn2)).toContain(
+      '**Formats:** application/octet-stream (323), image/bmp (530), application/vnd.openxmlformats-officedocument.spreadsheetml.sheet (1)',
+    );
+
+    teardownServices();
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.7910/dvn/zhqz1r', {
+          sizes: Array.from({ length: 770 }, (_, i) => `${i}`),
+          formats: [
+            'application/zip',
+            'application/json',
+            'application/zip',
+            'application/octet-stream',
+            'application/geopackage+sqlite3',
+            ...Array.from({ length: 69 }, () => 'application/zip'),
+            ...Array.from({ length: 302 }, () => 'application/json'),
+            ...Array.from({ length: 302 }, () => 'application/octet-stream'),
+            ...Array.from({ length: 86 }, () => 'application/geopackage+sqlite3'),
+            'text/comma-separated-values',
+            'text/comma-separated-values',
+            'text/markdown',
+            'text/markdown',
+            'text/markdown',
+            'text/plain',
+          ],
+        }),
+      },
+    ]);
+    const dvn7 = await run('10.7910/dvn/zhqz1r');
+    expect(output(dvn7).formats).toEqual([
+      'application/zip',
+      'application/json',
+      'application/octet-stream',
+      'application/geopackage+sqlite3',
+      'text/comma-separated-values',
+      'text/markdown',
+      'text/plain',
+    ]);
+    expect(output(dvn7).formatCounts).toEqual({
+      'application/zip': 71,
+      'application/json': 303,
+      'application/octet-stream': 303,
+      'application/geopackage+sqlite3': 87,
+      'text/comma-separated-values': 2,
+      'text/markdown': 3,
+      'text/plain': 1,
+    });
+    expect(contentText(dvn7)).toContain(
+      '**Formats:** application/zip (71), application/json (303), application/octet-stream (303), application/geopackage+sqlite3 (87), text/comma-separated-values (2), text/markdown (3), text/plain (1)',
+    );
+  });
+
+  it('pages sizes with alias resolution, adds sizes to sections echo, and rejects relation_types', async () => {
+    const sizes = Array.from({ length: 632 }, (_, i) => `${1_000_000 + i}`);
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.25625/pvfzce', {
+          creators: [{ name: 'DIGIS Team' }],
+          sizes: ['  ', ...sizes, ''],
+        }),
+      },
+    ]);
+
+    const seen: string[] = [];
+    for (let offset = 0; offset <= 700; offset += 100) {
+      const page = await call({
+        doi: '10.25625/pvfzce',
+        list: offset === 0 ? 'SIZES' : ' sizes ',
+        offset,
+      });
+      expect(page.isError).toBeFalsy();
+      const out = output(page);
+      const expectedSlice = sizes.slice(offset, offset + 100);
+      expect(out.sizes).toEqual(expectedSlice);
+      expect(out.listPage).toEqual({
+        list: 'sizes',
+        offset,
+        total: 632,
+        ...(offset + 100 < 632 && { nextOffset: offset + 100 }),
+      });
+      seen.push(...(out.sizes ?? []));
+    }
+    expect(seen).toEqual(sizes);
+    expect(http.calls).toHaveLength(1);
+
+    const combined = await call({
+      doi: '10.25625/pvfzce',
+      sections: ['creators'],
+      list: 'SIZES',
+      offset: 100,
+    });
+    expect(output(combined).sections).toEqual(['creators', 'sizes']);
+    expect(output(combined).sizes).toEqual(sizes.slice(100, 200));
+    expect(output(combined)).not.toHaveProperty('formats');
+    expect(output(combined)).not.toHaveProperty('formatCounts');
+    expect(output(combined)).not.toHaveProperty('truncatedLists');
+    expect(contentText(combined)).toContain('**Sections:** creators, sizes');
+
+    const conflict = await call({
+      doi: '10.25625/pvfzce',
+      list: 'sizes',
+      relation_types: ['IsCitedBy'],
+    });
+    expect(toolError(conflict)).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'relation_types_other_list' },
+    });
+
+    const badFormatsList = await call({ doi: '10.25625/pvfzce', list: 'formats' });
+    expect(toolError(badFormatsList).code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('keeps prototype-key formats and exact casing safe on both surfaces', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.5555/proto-formats', {
+          formats: [
+            '  text/csv  ',
+            '',
+            '   ',
+            'TEXT/CSV',
+            'text/csv',
+            'constructor',
+            '__proto__',
+            'toString',
+            'constructor',
+          ],
+        }),
+      },
+    ]);
+    const result = await run('10.5555/proto-formats');
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.formats).toEqual(['text/csv', 'TEXT/CSV', 'constructor', '__proto__', 'toString']);
+    expect(Object.entries(out.formatCounts ?? {})).toEqual(
+      expect.arrayContaining([
+        ['text/csv', 2],
+        ['TEXT/CSV', 1],
+        ['constructor', 2],
+        ['toString', 1],
+      ]),
+    );
+    const rendered = markdownText(contentText(result));
+    expect(rendered).toContain('text/csv (2)');
+    expect(rendered).toContain('TEXT/CSV (1)');
+    expect(rendered).toContain('constructor (2)');
+    expect(rendered).toContain('toString (1)');
+    expect(rendered).toContain('__proto__');
+
+    // Direct format() call with own __proto__ property from Object.fromEntries(Map)
+    const formatted = getWorkTool.format?.({
+      found: true,
+      doi: '10.5555/proto-formats',
+      formats: ['constructor', '__proto__'],
+      formatCounts: Object.fromEntries(
+        new Map([
+          ['constructor', 2],
+          ['__proto__', 1],
+        ]),
+      ),
+    } as z.infer<typeof getWorkTool.output>);
+    const directText = formatted?.[0]?.type === 'text' ? formatted[0].text : '';
+    expect(markdownText(directText)).toContain('constructor (2), __proto__ (1)');
+  });
+
+  it('caps contentUrls at 100, keeps it outside sections, and filters truncatedLists via SECTION_OF_FIELD (10.57761/8dea-wf98)', async () => {
+    const urls = Array.from(
+      { length: 995 },
+      (_, i) => `https://stanford.redivis.com/datasets/8b1m-bqcb0345g/tables/t-${i}?v=3.7`,
+    );
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.57761/8dea-wf98', {
+          titles: [{ title: 'Item Response Warehouse 8' }],
+          url: 'https://stanford.redivis.com/datasets/8b1m-bqcb0345g?v=3.7',
+          contentUrl: urls,
+          creators: Array.from({ length: 105 }, (_, i) => ({ name: `Creator ${i}` })),
+          subjects: Array.from({ length: 105 }, (_, i) => ({ subject: `Subject ${i}` })),
+          sizes: Array.from({ length: 105 }, (_, i) => `${i} bytes`),
+        }),
+      },
+    ]);
+
+    const full = await run('10.57761/8dea-wf98');
+    expect(output(full).contentUrls).toEqual(urls.slice(0, 100));
+    expect(output(full).truncatedLists).toEqual([
+      { field: 'contentUrls', shown: 100, total: 995, nextOffset: 100 },
+      { field: 'creators', shown: 100, total: 105, nextOffset: 100 },
+      { field: 'subjects', shown: 100, total: 105, nextOffset: 100 },
+      { field: 'sizes', shown: 100, total: 105, nextOffset: 100 },
+    ]);
+    expect(contentText(full)).toContain(
+      'contentUrls: 100 of 995; continue datacite_get_work with the same doi, list: "contentUrls", offset: 100',
+    );
+
+    const creatorsOnly = await call({ doi: '10.57761/8dea-wf98', sections: ['creators'] });
+    expect(output(creatorsOnly).sections).toEqual(['creators']);
+    expect(output(creatorsOnly).contentUrls).toEqual(urls.slice(0, 100));
+    expect(output(creatorsOnly).truncatedLists).toEqual([
+      { field: 'contentUrls', shown: 100, total: 995, nextOffset: 100 },
+      { field: 'creators', shown: 100, total: 105, nextOffset: 100 },
+    ]);
+    expect(contentText(creatorsOnly)).toContain('contentUrls: 100 of 995');
+    expect(contentText(creatorsOnly)).toContain('creators: 100 of 105');
+    expect(contentText(creatorsOnly)).not.toContain('subjects: 100 of 105');
+    expect(contentText(creatorsOnly)).not.toContain('sizes: 100 of 105');
+
+    const rightsOnly = await call({ doi: '10.57761/8dea-wf98', sections: ['rights'] });
+    expect(output(rightsOnly).sections).toEqual(['rights']);
+    expect(output(rightsOnly).contentUrls).toEqual(urls.slice(0, 100));
+    expect(output(rightsOnly).truncatedLists).toEqual([
+      { field: 'contentUrls', shown: 100, total: 995, nextOffset: 100 },
+    ]);
+    expect(contentText(rightsOnly)).toContain('contentUrls: 100 of 995');
+    expect(contentText(rightsOnly)).not.toContain('creators: 100 of 105');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('pages all 995 contentUrls via canonical name and aliases, handles empty/past-end, and rejects relation_types', async () => {
+    const urls = Array.from(
+      { length: 995 },
+      (_, i) => `https://stanford.redivis.com/datasets/8b1m-bqcb0345g/tables/t-${i}?v=3.7`,
+    );
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage('10.57761/8dea-wf98', {
+          contentUrl: [' ', ...urls, ''],
+          creators: [{ name: 'Ben Domingue' }],
+        }),
+      },
+    ]);
+
+    const aliases = [
+      'contentUrls',
+      'content_urls',
+      'content-urls',
+      'contenturls',
+      ' Content URLs ',
+    ];
+    const seen: string[] = [];
+    for (let pageIndex = 0; pageIndex < 10; pageIndex++) {
+      const offset = pageIndex * 100;
+      const list = aliases[pageIndex % aliases.length];
+      const page = await call({
+        doi: '10.57761/8dea-wf98',
+        sections: ['creators'],
+        list,
+        offset,
+      });
+      expect(page.isError).toBeFalsy();
+      const out = output(page);
+      expect(out.sections).toEqual(['creators']);
+      expect(out.contentUrls).toEqual(urls.slice(offset, offset + 100));
+      expect(out.listPage).toEqual({
+        list: 'contentUrls',
+        offset,
+        total: 995,
+        ...(offset + 100 < 995 && { nextOffset: offset + 100 }),
+      });
+      expect(out).not.toHaveProperty('truncatedLists');
+      seen.push(...(out.contentUrls ?? []));
+    }
+    expect(seen).toEqual(urls);
+    expect(http.calls).toHaveLength(1);
+
+    const past = await call({ doi: '10.57761/8dea-wf98', list: 'content_urls', offset: 995 });
+    expect(output(past).contentUrls).toEqual([]);
+    expect(output(past).listPage).toEqual({ list: 'contentUrls', offset: 995, total: 995 });
+    expect(contentText(past)).toContain('contentUrls · offset 995 · total 995 · end of list');
+
+    const conflict = await call({
+      doi: '10.57761/8dea-wf98',
+      list: 'content_urls',
+      relation_types: ['IsCitedBy'],
+    });
+    expect(toolError(conflict)).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'relation_types_other_list' },
+    });
+    expect(http.calls).toHaveLength(1);
+
+    // Record with no contentUrl: omitted when unselected, [] with listPage when selected
+    teardownServices();
+    initServices([{ match: dataCite('/dois'), respond: recordPage('10.5555/no-urls', {}) }]);
+    const unselected = await run('10.5555/no-urls');
+    expect(output(unselected)).not.toHaveProperty('contentUrls');
+
+    const selectedEmpty = await call({ doi: '10.5555/no-urls', list: 'contentUrls' });
+    expect(output(selectedEmpty).contentUrls).toEqual([]);
+    expect(output(selectedEmpty).listPage).toEqual({ list: 'contentUrls', offset: 0, total: 0 });
+    expect(contentText(selectedEmpty)).toContain('contentUrls · offset 0 · total 0 · end of list');
   });
 });
 
@@ -2206,7 +2690,7 @@ describe('rate limiting', () => {
     const error = toolError(result);
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ reason: 'rate_limited', retryAfter: 30, retryable: true });
-    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30)');
+    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30 s)');
     expect(http.calls).toHaveLength(1);
   });
 
@@ -2422,5 +2906,438 @@ describe('DataCite Schema 4.6 unknown-value codes', () => {
     expect(text).toContain('# None — TBA for uNAS with :none inline\n');
     expect(text).toContain('**Publisher:** TBA Press\n');
     expect(text).toContain('## Creators\n- (:unkn) unknown\n- None\n');
+  });
+});
+
+describe('include_over_time', () => {
+  const singleDoiResponse = (doi: string, attributes: Record<string, unknown>) =>
+    json({ data: { id: doi, type: 'dois', attributes: { doi, ...attributes } } });
+
+  const ERA5_DOI = '10.24381/cds.adbb2d47';
+  const ERA5_CITATIONS = [
+    { year: '2021', total: 1 },
+    { year: '2022', total: 45 },
+    { year: '2024', total: 239 },
+    { year: '2025', total: 753 },
+    { year: '2026', total: 957 },
+  ];
+
+  // Verbatim captured live from /dois/10.5061%2Fdryad.234 (2026-12-28).
+  const DRYAD_234_CITATIONS = [
+    { year: '0000', total: 1 },
+    { year: '2015', total: 1 },
+    { year: '2016', total: 12 },
+    { year: '2017', total: 11 },
+    { year: '2018', total: 11 },
+    { year: '2019', total: 1 },
+    { year: '2020', total: 4 },
+    { year: '2022', total: 55 },
+    { year: '2023', total: 31 },
+    { year: '2024', total: 42 },
+    { year: '2025', total: 57 },
+    { year: '2026', total: 54 },
+  ];
+  const parseMonthly = (encoded: string) =>
+    encoded.split(',').map((pair) => {
+      const [yearMonth, total] = pair.split(':');
+      return { yearMonth: yearMonth!, total: Number(total) };
+    });
+  const DRYAD_234_VIEWS = parseMonthly(
+    '2010-11:95,2010-12:75,2011-01:126,2011-02:79,2011-04:93,2011-05:127,2011-06:123,2011-07:120,2011-08:119,2011-09:114,2011-10:98,2011-11:134,2011-12:86,2012-01:207,2012-02:134,2012-03:192,2012-04:56,2013-04:4,2014-01:262,2014-03:360,2014-04:374,2014-08:229,2014-10:232,2014-11:230,2014-12:312,2015-01:211,2015-02:303,2015-03:311,2015-04:280,2015-05:280,2015-06:269,2015-07:262,2015-08:226,2015-09:335,2015-10:312,2015-11:242,2015-12:222,2016-01:276,2016-02:295,2016-03:279,2016-04:184,2016-05:262,2016-06:219,2016-07:196,2016-08:223,2016-09:280,2016-10:199,2016-11:373,2016-12:263,2017-01:327,2017-02:355,2017-03:412,2017-04:368,2017-05:358,2017-06:259,2017-07:268,2017-08:358,2017-09:369,2017-10:310,2017-12:264,2018-01:330,2018-02:364,2018-03:293,2018-04:338,2018-05:333,2018-06:31,2018-09:217,2018-10:341,2018-11:343,2018-12:287,2019-01:299,2019-02:305,2019-03:377,2019-04:389,2019-05:356,2019-06:285,2019-07:327,2019-08:388,2019-09:77,2019-10:362,2019-12:354,2020-01:364,2020-02:414,2020-03:477,2020-04:616,2020-05:515,2020-06:537,2020-07:456,2020-08:177,2020-09:412,2020-10:378,2020-11:418,2020-12:332,2021-01:346,2021-02:292,2021-03:520,2021-04:517,2021-05:427,2021-06:488,2021-07:362,2021-08:433,2021-09:477,2021-10:461,2021-11:800,2021-12:347,2022-01:535,2022-02:569,2022-03:483,2022-04:505,2022-05:556,2022-06:443,2022-07:460,2022-08:690,2022-09:550,2022-10:536,2022-11:644,2022-12:471,2023-01:605,2023-02:517,2023-03:771,2023-04:528,2023-05:414,2023-06:589,2023-07:528,2023-08:634,2023-09:879,2023-10:977,2023-11:1716,2023-12:164,2024-01:431,2024-02:496,2024-03:527,2024-04:429,2024-05:575,2024-06:413,2024-07:420,2024-08:367,2024-09:384,2024-10:518,2024-12:305,2025-01:390,2025-02:556,2025-03:560,2025-04:527,2025-05:694,2025-06:733,2025-08:519,2025-09:685,2025-10:705,2025-11:578,2025-12:547,2026-01:568,2026-02:575,2026-03:687,2026-04:786,2026-05:699,2026-06:617,2026-07:626,2026-08:602,2026-09:653,2026-10:672,2026-11:608',
+  );
+  const DRYAD_234_DOWNLOADS = parseMonthly(
+    '2010-11:88,2010-12:64,2011-01:107,2011-02:67,2011-03:83,2011-04:74,2011-05:112,2011-06:101,2011-07:104,2011-08:107,2011-09:96,2011-10:78,2011-11:107,2011-12:59,2012-01:104,2012-02:102,2012-03:108,2012-04:32,2014-01:177,2014-02:221,2014-04:226,2014-05:244,2014-08:191,2014-10:186,2014-11:187,2014-12:134,2015-01:160,2015-02:254,2015-03:202,2015-04:201,2015-05:187,2015-06:172,2015-07:199,2015-08:147,2015-09:279,2015-10:226,2015-11:172,2015-12:161,2016-01:186,2016-02:208,2016-03:206,2016-04:127,2016-05:181,2016-06:147,2016-07:137,2016-08:150,2016-09:182,2016-10:143,2016-11:251,2016-12:174,2017-01:229,2017-02:255,2017-03:313,2017-04:273,2017-05:260,2017-06:169,2017-07:171,2017-08:236,2017-09:246,2017-10:216,2017-12:166,2018-01:174,2018-02:219,2018-03:196,2018-04:202,2018-05:155,2018-06:3,2018-09:136,2018-10:206,2018-11:208,2018-12:174,2019-01:190,2019-02:205,2019-03:239,2019-04:233,2019-05:225,2019-06:177,2019-07:204,2019-08:245,2019-10:101,2019-11:113,2019-12:76,2020-01:74,2020-02:86,2020-03:121,2020-04:156,2020-05:120,2020-06:138,2020-07:95,2020-08:36,2020-09:85,2020-10:92,2020-11:102,2020-12:75,2021-01:61,2021-02:58,2021-03:133,2021-04:130,2021-05:83,2021-06:90,2021-07:74,2021-08:100,2021-09:97,2021-10:97,2021-11:120,2021-12:90,2022-01:121,2022-02:104,2022-03:103,2022-04:108,2022-05:108,2022-06:107,2022-07:112,2022-08:141,2022-09:112,2022-10:134,2022-11:120,2022-12:92,2023-01:124,2023-02:105,2023-03:164,2023-04:104,2023-05:84,2023-06:109,2023-07:92,2023-08:115,2023-09:129,2023-10:97,2023-11:128,2023-12:30,2024-01:164,2024-02:187,2024-03:203,2024-04:169,2024-05:177,2024-06:182,2024-07:178,2024-08:160,2024-09:173,2024-10:257,2024-12:130,2025-01:174,2025-02:221,2025-03:212,2025-04:257,2025-05:302,2025-06:285,2025-08:187,2025-09:279,2025-10:296,2025-11:230,2025-12:189,2026-01:201,2026-02:243,2026-03:278,2026-04:288,2026-05:279,2026-06:261,2026-07:235,2026-08:175,2026-09:261,2026-10:219,2026-11:207',
+  );
+
+  it('omits overTime and issues only the /dois list query by default (characterization)', async () => {
+    const { http } = initServices([DRYAD_234]);
+    const result = await run('10.5061/dryad.234');
+    expect(result.isError).not.toBe(true);
+    expect(http.calls).toHaveLength(1);
+    expect(requestUrl(http, 0).pathname).toBe('/dois');
+    expect(output(result)).not.toHaveProperty('overTime');
+    expect(contentText(result)).not.toContain('## Over time');
+  });
+
+  it('treats false, empty string, null, and "false" as unset (1 request), and rejects non-boolean values', async () => {
+    const callRaw = (input: Record<string, unknown>) =>
+      runToolContract(getWorkTool, input as z.input<typeof getWorkTool.input>);
+    for (const value of [false, '', null, 'false']) {
+      const { http } = initServices([DRYAD_234]);
+      const result = await callRaw({
+        doi: '10.5061/dryad.234',
+        include_over_time: value,
+      });
+      expect(result.isError).not.toBe(true);
+      expect(http.calls).toHaveLength(1);
+      expect(output(result)).not.toHaveProperty('overTime');
+      expect(contentText(result)).not.toContain('## Over time');
+      teardownServices();
+    }
+    const { http } = initServices([DRYAD_234]);
+    for (const invalid of ['yes', 1]) {
+      const result = await callRaw({
+        doi: '10.5061/dryad.234',
+        include_over_time: invalid,
+      });
+      expect(toolError(result).code).toBe(JsonRpcErrorCode.InvalidParams);
+    }
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('returns ERA5 overTime on both surfaces and discloses empty monthly series without claiming zero use', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(ERA5_DOI, {
+          titles: [{ title: 'ERA5 hourly data on single levels from 1940 to present' }],
+          citationCount: 1991,
+        }),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(ERA5_DOI)}`),
+        respond: singleDoiResponse(ERA5_DOI, {
+          citationsOverTime: ERA5_CITATIONS,
+          viewsOverTime: [],
+          downloadsOverTime: [],
+        }),
+      },
+    ]);
+    const result = await runToolContract(getWorkTool, {
+      doi: ERA5_DOI,
+      include_over_time: true,
+    });
+    expect(result.isError).not.toBe(true);
+    expect(requestUrls(http).map((u) => u.pathname)).toEqual([
+      '/dois',
+      '/dois/10.24381%2Fcds.adbb2d47',
+    ]);
+    expect(output(result).overTime).toStrictEqual({
+      citations: [
+        { year: 2021, total: 1 },
+        { year: 2022, total: 45 },
+        { year: 2024, total: 239 },
+        { year: 2025, total: 753 },
+        { year: 2026, total: 957 },
+      ],
+      views: [],
+      downloads: [],
+    });
+    const text = contentText(result);
+    expect(text).toContain('## Over time');
+    expect(text).toContain('2021: 1 · 2022: 45 · 2024: 239 · 2025: 753 · 2026: 957');
+    expect(text).toContain('**Views by month:** no monthly series reported');
+    expect(text).toContain('**Downloads by month:** no monthly series reported');
+    expect(text).not.toContain('Citations without year');
+    expect(markdownText(text)).toContain('Over time');
+    expect(markdownText(text)).toContain('2021: 1 · 2022: 45 · 2024: 239 · 2025: 753 · 2026: 957');
+  });
+
+  it('returns dryad.234 overTime ("0000" -> citationsWithoutYear: 1, 162 view months, 163 download months) on both surfaces', async () => {
+    initServices([
+      DRYAD_234,
+      {
+        match: dataCite(`/dois/${encodeURIComponent('10.5061/dryad.234')}`),
+        respond: singleDoiResponse('10.5061/dryad.234', {
+          citationsOverTime: DRYAD_234_CITATIONS,
+          viewsOverTime: DRYAD_234_VIEWS,
+          downloadsOverTime: DRYAD_234_DOWNLOADS,
+        }),
+      },
+    ]);
+    const result = await runToolContract(getWorkTool, {
+      doi: '10.5061/dryad.234',
+      include_over_time: 'true',
+    } as unknown as z.input<typeof getWorkTool.input>);
+    const out = output(result);
+    expect(out.overTime?.citationsWithoutYear).toBe(1);
+    expect(out.overTime?.citations).toHaveLength(11);
+    expect(out.overTime?.views).toHaveLength(162);
+    expect(out.overTime?.downloads).toHaveLength(163);
+
+    const text = contentText(result);
+    expect(text).toContain('## Over time');
+    expect(text).toContain('**Citations without year:** 1');
+    expect(text).toContain('2015: 1');
+    expect(text).toContain('2026: 54');
+    expect(text).toContain('2010-11: 95');
+    expect(text).toContain('2023-11: 1,716');
+    expect(text).toContain('2026-11: 608');
+    expect(text).toContain('2010-11: 88');
+    expect(text).toContain('2026-11: 207');
+  });
+
+  it('returns empty arrays without citationsWithoutYear for a sparse record and discloses all three series cleanly', async () => {
+    const doi = '10.57967/hf/12846';
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, { titles: [{ title: 'Sparse dataset' }] }),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(doi)}`),
+        respond: singleDoiResponse(doi, {
+          citationsOverTime: [],
+          viewsOverTime: [],
+          downloadsOverTime: [],
+        }),
+      },
+    ]);
+    const result = await runToolContract(getWorkTool, { doi, include_over_time: true });
+    expect(output(result).overTime).toStrictEqual({ citations: [], views: [], downloads: [] });
+    const text = contentText(result);
+    expect(text).toContain('## Over time');
+    expect(text).toContain('**Citations by year:** no yearly series reported');
+    expect(text).toContain('**Views by month:** no monthly series reported');
+    expect(text).toContain('**Downloads by month:** no monthly series reported');
+    expect(text).not.toContain('Citations without year');
+  });
+
+  it('encodes # and literal % DOIs for /dois/{doi} and never calls /dois/{doi} on found: false', async () => {
+    for (const doi of [
+      '10.15475/dhz/kfn/1914/1/2#page-8',
+      '10.18716/nmrshiftdb2/60004113/mrc_methanol-d4%20%28cd3od%29',
+    ]) {
+      const { http } = initServices([
+        {
+          match: dataCite('/dois'),
+          respond: recordPage(doi, { titles: [{ title: 'Special DOI' }] }),
+        },
+        {
+          match: dataCite(`/dois/${encodeURIComponent(doi)}`),
+          respond: singleDoiResponse(doi, {
+            citationsOverTime: [{ year: '2025', total: 2 }],
+            viewsOverTime: [],
+            downloadsOverTime: [],
+          }),
+        },
+      ]);
+      const result = await runToolContract(getWorkTool, { doi, include_over_time: true });
+      expect(output(result).overTime?.citations).toEqual([{ year: 2025, total: 2 }]);
+      expect(requestUrls(http).map((u) => u.pathname)).toEqual([
+        '/dois',
+        `/dois/${encodeURIComponent(doi)}`,
+      ]);
+      teardownServices();
+    }
+
+    // found: false never calls /dois/{doi}
+    const crossref = '10.1038/nature12373';
+    const { http } = initServices([
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+      { match: doiRa(crossref), respond: fixtureResponse('doi-ra/crossref.json') },
+    ]);
+    const miss = await runToolContract(getWorkTool, { doi: crossref, include_over_time: true });
+    expect(output(miss)).toMatchObject({ found: false, missReason: 'other_agency' });
+    expect(output(miss)).not.toHaveProperty('overTime');
+    expect(http.calls).toHaveLength(2);
+    expect(
+      requestUrls(http).every((u) => u.pathname !== `/dois/${encodeURIComponent(crossref)}`),
+    ).toBe(true);
+  });
+
+  it('works with sections and list/offset without adding overTime to sections, and serves repeat/paged calls from cache with 0 extra requests', async () => {
+    const doi = '10.5555/paged-ot';
+    const { http, cache } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          titles: [{ title: 'Paged work' }],
+          creators: Array.from({ length: 105 }, (_, i) => ({ name: `Author ${i}` })),
+        }),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(doi)}`),
+        respond: singleDoiResponse(doi, {
+          citationsOverTime: [{ year: '2026', total: 9 }],
+          viewsOverTime: [{ yearMonth: '2026-01', total: 12 }],
+          downloadsOverTime: [],
+        }),
+      },
+    ]);
+
+    // 1. With sections: ['creators'] — overTime returns without appearing in sections echo
+    const first = await runToolContract(getWorkTool, {
+      doi,
+      sections: ['creators'],
+      include_over_time: true,
+    });
+    expect(output(first).sections).toEqual(['creators']);
+    expect(output(first).overTime).toStrictEqual({
+      citations: [{ year: 2026, total: 9 }],
+      views: [{ yearMonth: '2026-01', total: 12 }],
+      downloads: [],
+    });
+    expect(contentText(first)).toContain('## Over time');
+    expect(http.calls).toHaveLength(2);
+    // Raw single-DOI response must NOT enter shared HTTP cache.
+    expect(cache.get(`${DATACITE}/dois/${encodeURIComponent(doi)}`)).toBeUndefined();
+
+    // 2. Paging creators at offset 100 with include_over_time: true makes 0 additional HTTP requests!
+    const paged = await runToolContract(getWorkTool, {
+      doi,
+      list: 'creators',
+      offset: 100,
+      include_over_time: true,
+    });
+    expect(output(paged).listPage).toEqual({ list: 'creators', offset: 100, total: 105 });
+    expect(output(paged).creators).toHaveLength(5);
+    expect(output(paged).overTime).toStrictEqual({
+      citations: [{ year: 2026, total: 9 }],
+      views: [{ yearMonth: '2026-01', total: 12 }],
+      downloads: [],
+    });
+    expect(http.calls).toHaveLength(2);
+
+    // 3. Rejects 'overTime' as a section name
+    const bad = await runToolContract(getWorkTool, { doi, sections: ['overTime'] });
+    expect(toolError(bad).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+
+  it('degrades to record + composed notice (coexisting with polygon notices) on failure or saturation, without caching', async () => {
+    const doi = '10.5555/degrade-both';
+    let fail = true;
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: recordPage(doi, {
+          titles: [{ title: 'Malformed geo work' }],
+          geoLocations: [
+            { geoLocationPolygon: [{ polygonPoint: { pointLatitude: 'bad', pointLongitude: 1 } }] },
+            { geoLocationPlace: 'Alps' },
+          ],
+        }),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(doi)}`),
+        respond: () =>
+          fail
+            ? json({ errors: [{ status: '503' }] }, { status: 503 })
+            : singleDoiResponse(doi, {
+                citationsOverTime: [{ year: '2026', total: 3 }],
+                viewsOverTime: [],
+                downloadsOverTime: [],
+              }),
+      },
+    ]);
+
+    // Both malformed-polygon and over-time degradation notices coexist!
+    const degraded = await runToolContract(getWorkTool, { doi, include_over_time: true });
+    expect(degraded.isError).not.toBe(true);
+    expect(output(degraded)).not.toHaveProperty('overTime');
+    expect(output(degraded)).toMatchObject({
+      found: true,
+      notice: expect.stringContaining('1 malformed geographic polygon(s) omitted'),
+    });
+    expect(output(degraded).notice).toContain('Over-time series omitted');
+    expect(contentText(degraded)).toContain('1 malformed geographic polygon(s) omitted');
+    expect(contentText(degraded)).toContain('Over-time series omitted');
+    expect(contentText(degraded)).not.toContain('## Over time');
+    expect(getDataCiteService().overTimeCache.get(doi)).toBeUndefined();
+
+    // When sections omits geoLocations, only the over-time notice appears.
+    const noGeo = await runToolContract(getWorkTool, {
+      doi,
+      sections: ['creators'],
+      include_over_time: true,
+    });
+    expect(output(noGeo).notice).not.toContain('malformed');
+    expect(output(noGeo).notice).toContain('Over-time series omitted');
+
+    // Failure was not cached: next call recovers once upstream answers 200.
+    fail = false;
+    const recovered = await runToolContract(getWorkTool, { doi, include_over_time: true });
+    expect(output(recovered).overTime?.citations).toEqual([{ year: 2026, total: 3 }]);
+    expect(output(recovered).notice).toBe(
+      '1 malformed geographic polygon(s) omitted because they contain incomplete or invalid coordinates; other valid geographic fields are retained.',
+    );
+    expect(
+      http.calls.filter((c) => new URL(c.request.url).pathname.startsWith('/dois/')),
+    ).toHaveLength(3);
+  });
+
+  it('discloses concurrency saturation through notice when 2 optional over-time fetches are already in flight', async () => {
+    const releases: Array<() => void> = [];
+    let notifyBothStarted: (() => void) | undefined;
+    const bothStarted = new Promise<void>((resolve) => {
+      notifyBothStarted = resolve;
+    });
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: (req) => {
+          const q = new URL(req.url).searchParams.get('query') ?? '';
+          const doi = /doi:"([^"]+)"/.exec(q)?.[1] ?? '10.5555/sat';
+          return recordPage(doi, { titles: [{ title: `Work ${doi}` }] });
+        },
+      },
+      {
+        match: (req) => new URL(req.url).pathname.startsWith('/dois/10.5555%2Fsat-'),
+        respond: () =>
+          new Promise<Response>((resolve) => {
+            releases.push(() =>
+              resolve(
+                singleDoiResponse('10.5555/sat', {
+                  citationsOverTime: [{ year: '2026', total: 1 }],
+                  viewsOverTime: [],
+                  downloadsOverTime: [],
+                }),
+              ),
+            );
+            if (releases.length === 2) notifyBothStarted?.();
+          }),
+      },
+    ]);
+    const p1 = runToolContract(getWorkTool, { doi: '10.5555/sat-1', include_over_time: true });
+    const p2 = runToolContract(getWorkTool, { doi: '10.5555/sat-2', include_over_time: true });
+    await bothStarted;
+    const p3 = await runToolContract(getWorkTool, {
+      doi: '10.5555/sat-3',
+      include_over_time: true,
+    });
+    expect(p3.isError).not.toBe(true);
+    expect(output(p3)).not.toHaveProperty('overTime');
+    expect(output(p3).notice).toContain('concurrency capacity');
+    expect(contentText(p3)).toContain('concurrency capacity');
+    for (const release of releases) release();
+    await Promise.all([p1, p2]);
+  });
+
+  it('propagates caller cancellation and rate_limited from /dois/{doi} as tool errors instead of degrading', async () => {
+    const doi = '10.5555/err-ot';
+    // 1. Rate limited
+    {
+      initServices([
+        { match: dataCite('/dois'), respond: recordPage(doi, { titles: [{ title: 'Work' }] }) },
+        { match: dataCite(`/dois/${encodeURIComponent(doi)}`), respond: rateLimitResponse() },
+      ]);
+      const result = await runToolContract(getWorkTool, { doi, include_over_time: true });
+      const error = toolError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(error.data).toMatchObject({ reason: 'rate_limited', retryable: true });
+      teardownServices();
+    }
+
+    // 2. Caller cancellation during /dois/{doi}
+    {
+      const controller = new AbortController();
+      initServices([
+        { match: dataCite('/dois'), respond: recordPage(doi, { titles: [{ title: 'Work' }] }) },
+        {
+          match: dataCite(`/dois/${encodeURIComponent(doi)}`),
+          respond: () => {
+            controller.abort(new DOMException('Over-time cancelled.', 'AbortError'));
+            return Promise.reject(controller.signal.reason);
+          },
+        },
+      ]);
+      const result = await runToolContract(
+        getWorkTool,
+        { doi, include_over_time: true },
+        { context: { signal: controller.signal } },
+      );
+      expect(toolError(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(contentText(result)).toContain('Over-time cancelled.');
+    }
   });
 });

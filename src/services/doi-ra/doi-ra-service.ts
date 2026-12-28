@@ -9,10 +9,10 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import { internalError } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, type Pacer } from '@cyanheads/mcp-ts-core/utils';
-import { TtlCache } from '@/services/http/ttl-cache.js';
 import {
-  type CachedResponse,
+  createResponseCache,
   isUnanswered,
+  type ResponseCache,
   UpstreamClient,
   userAgent,
 } from '@/services/http/upstream-client.js';
@@ -29,7 +29,7 @@ export interface MissClassification {
 /** Construction options for {@link RegistrationAgencyService}. */
 export interface RegistrationAgencyServiceOptions {
   /** Response cache, shared with the DataCite service in production. */
-  cache?: TtlCache<CachedResponse>;
+  cache?: ResponseCache;
   contactEmail?: string;
   fetch: typeof globalThis.fetch;
   pacer?: Pacer;
@@ -51,7 +51,7 @@ export class RegistrationAgencyService {
     this.client = new UpstreamClient({
       service: 'doi.org',
       fetch: options.fetch,
-      cache: options.cache ?? new TtlCache<CachedResponse>(),
+      cache: options.cache ?? createResponseCache(),
       pacer: this.pacer,
       cooldown: { baseMs: 30_000, maxMs: 300_000 },
       userAgent: userAgent(options.version ?? config.mcpServerVersion, options.contactEmail),
@@ -73,7 +73,7 @@ export class RegistrationAgencyService {
       answer = await this.client.get(
         {
           url: `https://doi.org/ra/${encodeURIComponent(doi)}`,
-          operation: 'registrationAgency',
+          operation: 'doi.org registration-agency lookup',
           acceptStatuses: [200],
           ttlMs: () => 24 * 60 * 60_000,
         },

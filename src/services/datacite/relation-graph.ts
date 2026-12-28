@@ -10,6 +10,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   ATTEMPT_TIMEOUT_MS,
   CALL_DEADLINE_MS,
@@ -90,9 +91,10 @@ export interface ReverseRead {
   total: number;
 }
 
-/** A reverse query's records and reach; `listed` when the first page's related identifiers stopped the read. */
+/** A reverse query's records and reach; `listed` when large records stopped page 2, `page2Failed` when page 2 did not answer. */
 interface ReverseRecords {
   listed?: number;
+  page2Failed?: boolean;
   read: ReverseRead;
   records: RawDoiResource[];
 }
@@ -113,6 +115,7 @@ export interface RelationGraph {
     reverseMetadata: {
       fetched: number;
       secondHop?: ReverseRead;
+      secondHopUnread?: boolean;
       status: 'ok' | 'skipped';
       total: number;
     };
@@ -146,6 +149,8 @@ export interface TraceResult {
   capBound: boolean;
   /** Edges between the returned nodes before {@link MAX_EDGES} applied; above `graph.edges.length` when it bound. */
   edgesFound: number;
+  /** Reverse-relation 100-record pages that did not answer (keeping page 1). */
+  failedReverse: { root?: boolean; secondHop?: boolean };
   /** Every edge found, including those the cap dropped with an endpoint it left out. */
   foundEdges: GraphEdge[];
   /**
@@ -168,6 +173,17 @@ export interface TraceResult {
    * flat). Absent in Event-Data-only mode, which sends none.
    */
   reverseQuery?: string;
+  /**
+   * Present when at least one second-hop read did not answer: `frontier` lists the
+   * expanded frontier DOIs in node order, `ownUnanswered` lists those whose own-metadata
+   * lookup did not answer, and `reversePage1` is true when the second hop's reverse
+   * lookup first page did not answer.
+   */
+  secondHopUnread?: {
+    frontier: string[];
+    ownUnanswered: string[];
+    reversePage1: boolean;
+  };
   /**
    * Event Data objects of a non-DataCite root left out because their lookup did not
    * answer in time, so nothing showed them to be DataCite DOIs.
@@ -518,6 +534,7 @@ export async function traceRelations(
   let beyondFrontier = 0;
   let frontierSize = 0;
   let secondHop: ReverseRecords | undefined;
+  let secondHopUnread: TraceResult['secondHopUnread'];
 
   /**
    * Calls 5 ∥ 6: the second hop through own and reverse metadata of DataCite frontier nodes.
@@ -548,11 +565,41 @@ export async function traceRelations(
     } else if (frontier.length > 0) {
       beyondFrontier = neighbours.length - frontier.length;
       const frontierSet = new Set(frontier);
-      const [own, reverse2] = await Promise.all([
-        service.hydrate(frontier, NODE_WITH_RELATIONS_FIELDS, ctx),
-        readReverse(service, reverseRelationQuery(frontier, reverseTypes), ctx),
+      const callDeadline = startedAt + CALL_DEADLINE_MS;
+      const sibling = new AbortController();
+      let fatalError: { error: unknown } | undefined;
+      const runLeg = <T>(work: Promise<T>): Promise<T> =>
+        work.catch((error: unknown) => {
+          if (!fatalError) {
+            fatalError = { error };
+            sibling.abort();
+          }
+          throw error;
+        });
+      const [ownResult, reverseResult] = await Promise.allSettled([
+        runLeg(
+          service.hydrate(frontier, NODE_WITH_RELATIONS_FIELDS, ctx, callDeadline, sibling.signal),
+        ),
+        runLeg(
+          readSecondHopReverse(
+            service,
+            reverseRelationQuery(frontier, reverseTypes),
+            ctx,
+            sibling.signal,
+          ),
+        ),
       ]);
+      if (fatalError) throw fatalError.error;
+      if (ownResult.status === 'rejected') throw ownResult.reason;
+      if (reverseResult.status === 'rejected') throw reverseResult.reason;
+      const own = ownResult.value;
+      const reverse2 = reverseResult.value;
       secondHop = reverse2;
+      const ownUnanswered = frontier.filter((id) => own.unanswered.has(id));
+      const reversePage1 = reverse2 === undefined;
+      if (ownUnanswered.length > 0 || reversePage1 || reverse2?.page2Failed) {
+        secondHopUnread = { frontier, ownUnanswered, reversePage1 };
+      }
       const second: CandidatePool = new Map();
       const addSecond = (target: Target, record?: RawDoiResource) => {
         if (nodes.has(target.id) || second.has(target.id)) return;
@@ -565,7 +612,7 @@ export async function traceRelations(
           addSecond(assertion);
         }
       }
-      for (const record of reverse2.records) {
+      for (const record of reverse2?.records ?? []) {
         const from = recordDoi(record);
         if (from === root) continue;
         let asserted = false;
@@ -632,6 +679,7 @@ export async function traceRelations(
         status: eventOnly ? 'skipped' : 'ok',
         ...reverse.read,
         ...(secondHop && { secondHop: secondHop.read }),
+        ...(secondHopUnread && { secondHopUnread: true }),
       },
       eventData: eventCoverage,
     },
@@ -643,30 +691,53 @@ export async function traceRelations(
     beyondFrontier,
     capBound,
     edgesFound: keptEdges.length,
+    failedReverse: {
+      ...(reverse.page2Failed && { root: true }),
+      ...(secondHop?.page2Failed && { secondHop: true }),
+    },
     foundEdges,
     frontier: frontierSize,
     largeReverse: {
       ...(reverse.listed !== undefined && { root: reverse.listed }),
       ...(secondHop?.listed !== undefined && { secondHop: secondHop.listed }),
     },
+    ...(secondHopUnread && { secondHopUnread }),
     unconfirmedEvents,
     unexpanded,
     unhydrated: [...nodes.keys()].filter((id) => unanswered.has(id)).length,
   };
 }
 
+/** Whether a follow-up `/dois` read failure is an outage or timeout that preserves records already read. */
+const isDegradableFollowUp = (
+  error: unknown,
+  ctx: Context,
+  signal?: AbortSignal,
+): error is McpError =>
+  !ctx.signal.aborted &&
+  !signal?.aborted &&
+  isUnanswered(error) &&
+  error.code !== JsonRpcErrorCode.RateLimited;
+
 /**
  * Reads the records a reverse query matches, newest first: a first page of
- * {@link REVERSE_FIRST_PAGE}, then the {@link REVERSE_PAGE_SIZE} page when more match
- * and the first page lists at most {@link LARGE_PAGE_IDENTIFIERS} related identifiers
- * between them. `listed` is set when that count stopped the read at the first page.
+ * {@link REVERSE_FIRST_PAGE}, then the {@link REVERSE_PAGE_SIZE} page (single attempt)
+ * when more match and the first page lists at most {@link LARGE_PAGE_IDENTIFIERS}
+ * related identifiers between them. `listed` is set when that count stopped the read
+ * at the first page; `page2Failed` is set when the second page did not answer and the
+ * first page was kept.
  */
 async function readReverse(
   service: DataCiteService,
   query: string,
   ctx: Context,
+  options: { page1Attempts?: number; signal?: AbortSignal } = {},
 ): Promise<ReverseRecords> {
-  const first = await service.queryRecords(query, REVERSE_FIELDS, REVERSE_FIRST_PAGE, ctx);
+  const { page1Attempts, signal } = options;
+  const first = await service.queryRecords(query, REVERSE_FIELDS, REVERSE_FIRST_PAGE, ctx, {
+    ...(page1Attempts !== undefined && { attempts: page1Attempts }),
+    ...(signal !== undefined && { signal }),
+  });
   const total = first.meta.total ?? first.data.length;
   const read = { total, fetched: first.data.length };
   if (total <= first.data.length) return { read, records: first.data };
@@ -678,11 +749,43 @@ async function readReverse(
     0,
   );
   if (listed > LARGE_PAGE_IDENTIFIERS) return { listed, read, records: first.data };
-  const page = await service.queryRecords(query, REVERSE_FIELDS, REVERSE_PAGE_SIZE, ctx);
-  return {
-    read: { total: page.meta.total ?? page.data.length, fetched: page.data.length },
-    records: page.data,
-  };
+  try {
+    const page = await service.queryRecords(query, REVERSE_FIELDS, REVERSE_PAGE_SIZE, ctx, {
+      attempts: 1,
+      ...(signal !== undefined && { signal }),
+    });
+    return {
+      read: { total: page.meta.total ?? page.data.length, fetched: page.data.length },
+      records: page.data,
+    };
+  } catch (error) {
+    if (!isDegradableFollowUp(error, ctx, signal)) throw error;
+    ctx.log.warning('Reverse-relation page 2 did not answer; keeping page 1', {
+      code: error.code,
+      fetched: read.fetched,
+      total: read.total,
+    });
+    return { page2Failed: true, read, records: first.data };
+  }
+}
+
+/**
+ * Second-hop reverse read: single attempt on both pages, degrading a page-1
+ * outage or timeout to `undefined` so the first hop and frontier own metadata survive.
+ */
+async function readSecondHopReverse(
+  service: DataCiteService,
+  query: string,
+  ctx: Context,
+  signal: AbortSignal,
+): Promise<ReverseRecords | undefined> {
+  try {
+    return await readReverse(service, query, ctx, { page1Attempts: 1, signal });
+  } catch (error) {
+    if (!isDegradableFollowUp(error, ctx, signal)) throw error;
+    ctx.log.warning('Second-hop reverse-relation lookup did not answer', { code: error.code });
+    return undefined;
+  }
 }
 
 /**

@@ -84,7 +84,7 @@ export const providerIdString = () =>
     .max(MAX_CHARS.id)
     .regex(
       /^\s*[A-Za-z0-9-]+\s*$/,
-      'Expected a provider id of letters, digits, and hyphens, such as dryad; datacite_search_repositories returns it as providerId.',
+      'Expected a provider id of letters, digits, and hyphens, such as dryad; search datacite_search_repositories with provider_name to find its providerId.',
     );
 
 /**

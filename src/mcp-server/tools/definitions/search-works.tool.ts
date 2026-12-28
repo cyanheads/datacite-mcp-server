@@ -59,6 +59,7 @@ import {
 } from '@/services/datacite/query-builder.js';
 import type { RawClientResource, RawFacet } from '@/services/datacite/types.js';
 import { SEARCH_INCLUDES } from '@/services/datacite/types.js';
+import { CALL_DEADLINE_MS } from '@/services/http/upstream-client.js';
 import {
   FIELD_OF_SCIENCE_IDS,
   fieldOfScienceLabels,
@@ -67,7 +68,10 @@ import {
 import { buildResolver } from '@/services/reference/lookup.js';
 import { unknownFieldPrefix } from '@/services/reference/query-syntax.js';
 import {
+  CERTIFICATE_IDS,
+  LICENSES,
   RESOURCE_TYPE_IDS,
+  resolveCertificate,
   resolveResourceType,
   SORT_ORDER_IDS,
   SORT_ORDERS,
@@ -87,6 +91,9 @@ import {
 } from './_schemas.js';
 import { blockquote, flattenInline, num, numOrNA, orNA, tableCell, urlLink } from './_text.js';
 import { withdrawalLine, withdrawalSchema } from './_withdrawal.js';
+
+/** Disjunction formatter for multi-action recovery hints and missing-field lists. */
+const OR_LIST = new Intl.ListFormat('en', { type: 'disjunction' });
 
 /** Page numbers reach only this many matches upstream. */
 const PAGE_CEILING = 10_000;
@@ -122,21 +129,60 @@ function creativeCommonsPath(id: string): string | undefined {
   return match ? `creativecommons.org/licenses/${match[1]}/${match[2]}` : undefined;
 }
 
+/** Lowercases and strips spaces, hyphens, and underscores (preserving dots) for license-id suggestion lookup. */
+const normalizeLicenseKey = (value: string): string => value.toLowerCase().replace(/[\s_-]+/g, '');
+
+/**
+ * Common license ids and labels from {@link LICENSES} indexed by
+ * {@link normalizeLicenseKey} (`Map`-keyed for prototype safety). Strips an
+ * optional `DataCite:` prefix or trailing parenthetical note so spellings such
+ * as `"MIT License"`, `"Creative Commons Zero 1.0"`, and `"Public Domain Mark"`
+ * resolve to their canonical deposited id.
+ */
+const CANONICAL_LICENSE_BY_KEY: ReadonlyMap<string, string> = (() => {
+  const map = new Map<string, string>();
+  for (const { value, label } of LICENSES) {
+    map.set(normalizeLicenseKey(value), value);
+    map.set(normalizeLicenseKey(label), value);
+    const trimmed = label.replace(/^DataCite:\s*/i, '').replace(/\s*\([^)]*\)$/, '');
+    if (trimmed !== label) map.set(normalizeLicenseKey(trimmed), value);
+  }
+  return map;
+})();
+
 /**
  * The zero-hit notice for the licenses filter, which reads deposited ids only: it
  * names a case-sensitive `rightsUri` query that reaches works depositing the
- * license as a URI, for each requested id with a Creative Commons path.
+ * license as a URI, for each requested id (or its resolved canonical id) with a
+ * Creative Commons path, and suggests the canonical deposited id when a
+ * requested spelling matches an id or label in {@link LICENSES}.
  */
 function licensesZeroHitNotice(licenses: readonly string[]): string {
-  const clauses = licenses.flatMap((id) => {
-    const path = creativeCommonsPath(id);
-    return path ? [`rightsList.rightsUri:*${path}*`] : [];
-  });
+  const seenClauses = new Set<string>();
+  const clauses: string[] = [];
+  const seenSuggestions = new Set(licenses);
+  const suggestions: string[] = [];
+  for (const id of licenses) {
+    const canonical = CANONICAL_LICENSE_BY_KEY.get(normalizeLicenseKey(id));
+    const path = creativeCommonsPath(canonical ?? id);
+    if (path) {
+      const clause = `rightsList.rightsUri:*${path}*`;
+      if (!seenClauses.has(clause)) {
+        seenClauses.add(clause);
+        clauses.push(clause);
+      }
+    }
+    if (canonical && !seenSuggestions.has(canonical)) {
+      seenSuggestions.add(canonical);
+      suggestions.push(`"${id}" is usually deposited as ${canonical}.`);
+    }
+  }
   const reach =
     clauses.length > 0
       ? `query ${clauses.join(' OR ')} reaches such works, matching the URI case-sensitively`
       : 'query on rightsList.rightsUri reaches such works, matching the URI case-sensitively, e.g. rightsList.rightsUri:*creativecommons.org/licenses/by/4.0* for CC BY 4.0';
-  return `The licenses filter matches deposited license ids (rightsIdentifier) only, exactly as DataCite lowercases them, including internal spaces; check the licenses facet or datacite_list_reference topic licenses. A license deposited only as a URI has no id; ${reach}.`;
+  const suffix = suggestions.length > 0 ? ` ${suggestions.join(' ')}` : '';
+  return `The licenses filter matches deposited license ids (rightsIdentifier) only, exactly as DataCite lowercases them, including internal spaces; check the licenses facet or datacite_list_reference topic licenses. A license deposited only as a URI has no id; ${reach}.${suffix}`;
 }
 
 const VERSION_SCOPE_IDS = ['all', 'series', 'releases'] as const;
@@ -182,6 +228,7 @@ const AppliedFiltersSchema = z
     fields_of_science: z.string().optional().describe('Field-of-science clause as sent.'),
     repository_ids: z.string().optional().describe('client-id as sent.'),
     provider_ids: z.string().optional().describe('Provider clause as sent.'),
+    certificates: z.string().optional().describe('certificate as sent.'),
     licenses: z.string().optional().describe('license as sent.'),
     language: z.string().optional().describe('Language clause as sent.'),
     place: z.string().optional().describe('Place clause as sent.'),
@@ -200,6 +247,7 @@ const facetList = (list: RawFacet[] | undefined) =>
 /** The input, by its appliedFilters key, that sets each `/dois` parameter filter. */
 const FILTER_INPUTS = {
   affiliationCountry: 'affiliation_country',
+  certificates: 'certificates',
   clientIds: 'repository_ids',
   fundedBy: 'funder',
   includeFunderChildOrganizations: 'funder',
@@ -256,10 +304,53 @@ function workUrlShares(
   return shares;
 }
 
+/** Recovery guidance for a timed-out work search, naming only inputs active on that call. */
+function workSearchTimeoutHint(options: {
+  hasBbox: boolean;
+  hasInclude: boolean;
+  hasOtherFilters: boolean;
+  hasPlace: boolean;
+  hasQuery: boolean;
+  hasText: boolean;
+  includeFacets: boolean;
+  limit: number;
+  publishedFrom?: number;
+  publishedTo?: number;
+}): string {
+  const actions: string[] = [];
+  if (options.includeFacets) actions.push('drop include_facets');
+  if (options.hasText && options.hasQuery) actions.push('narrow text and query');
+  else if (options.hasText) actions.push('narrow text');
+  else if (options.hasQuery) actions.push('narrow query');
+  if (options.hasPlace) actions.push('drop place');
+  if (options.hasBbox) actions.push('narrow bbox');
+  if (options.hasInclude) actions.push('drop include');
+  if (options.publishedFrom !== undefined && options.publishedTo !== undefined) {
+    if (options.publishedFrom < options.publishedTo) {
+      actions.push('narrow the published_from/published_to year range');
+    }
+  } else if (options.publishedFrom !== undefined) {
+    actions.push('bound published_from with published_to');
+  } else if (options.publishedTo !== undefined) {
+    actions.push('bound published_to with published_from');
+  } else if (!options.hasOtherFilters || actions.length === 0) {
+    actions.push(
+      actions.length === 0 && options.limit <= 20
+        ? 'add a published_from/published_to year range or other filters'
+        : 'add a published_from/published_to year range',
+    );
+  }
+  if (actions.length === 0) {
+    actions.push('add more filters');
+  }
+  if (options.limit > 20) actions.push('lower limit');
+  return `Retry the call; if it times out again, ${OR_LIST.format(actions)}.`;
+}
+
 export const searchWorksTool = tool('datacite_search_works', {
   title: 'Search DataCite works',
   description:
-    'Search DataCite DOI metadata for datasets, software, samples, workflows, and other research outputs. Combine plain words (`text`) or OpenSearch query syntax (`query`) with filters for resource type, creator (ORCID iD or name), affiliation (ROR ID or name), affiliation country, funder (ROR ID, Crossref Funder ID, or name), subject, field of science, repository, provider, license, language, geographic place name or bounding box, publication-year range, and minimum citation count. Returns the total match count and compact rows — DOI, title, first creators, year, type, repository, licenses, citation/view/download counts, any deposited withdrawal marker, and, with a bounding box, whether the work lies in it — plus optional top facet counts. The total counts DOIs, so a versioned work counts once per DOI — its concept DOI and each version DOI, as Zenodo registers them; set version_scope to series to count each version series once, or releases to count only the versions. Page numbers reach the first 10,000 ranked matches; pass cursor "*" to walk any result set in full, in registration order.',
+    'Search DataCite DOI metadata for datasets, software, samples, workflows, and other research outputs. Combine plain words (`text`) or OpenSearch query syntax (`query`) with filters for resource type, creator (ORCID iD or name), affiliation (ROR ID or name), affiliation country, funder (ROR ID, Crossref Funder ID, or name), subject, field of science, repository, provider, repository certificate, license, language, geographic place name or bounding box, publication-year range, and minimum citation count. Returns the total match count and compact rows — DOI, title, first creators, year, deposited issue date, type, repository, licenses, citation/view/download counts, any deposited withdrawal marker, and, with a bounding box, whether the work lies in it — plus optional top facet counts. The total counts DOIs, so a versioned work counts once per DOI — its concept DOI and each version DOI, as Zenodo registers them; set version_scope to series to count each version series once, or releases to count only the versions. Page numbers reach the first 10,000 ranked matches; pass cursor "*" to walk any result set in full, in registration order.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -329,6 +420,15 @@ export const searchWorksTool = tool('datacite_search_works', {
         "Retry the same call shortly; to search now, set funder to the funder's ROR ID (bare or a ror.org URL), which needs no lookup, or set include_child_funders to false to match the Crossref Funder ID without child organizations.",
     },
     {
+      reason: 'search_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: `DataCite did not answer the work search within the ${CALL_DEADLINE_MS / 1000} s call deadline.`,
+      retryable: true,
+      thrownBy: 'service',
+      recovery:
+        'Retry the call; if it times out again, drop include_facets, narrow text or query, add a published_from/published_to year range or other filters, or drop place/bbox.',
+    },
+    {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       when: "This deployment's shared DataCite request budget is spent: its request queue could not start a request before the call's deadline, or DataCite answered HTTP 429.",
@@ -353,7 +453,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       'A creator ORCID iD (0000-0002-1825-0097, 16 digits, or an orcid.org URL; checksum verified) or an accent-sensitive name. Every name token must appear in one creator field. Includes apostrophe variants when they fit.',
     ),
     affiliation: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
-      'A ROR ID (021nxhr62 or a ror.org URL) or an accent-sensitive affiliation name phrase. Matches creators and contributors. Includes apostrophe variants when they fit.',
+      'A ROR ID (021nxhr62 or a ror.org URL) or an accent-sensitive affiliation name phrase. Matches creators and contributors. Includes apostrophe variants when they fit. A ROR ID matches only affiliations deposited with that identifier; a name reaches the others.',
     ),
     affiliation_country: optionalString(
       z
@@ -363,7 +463,7 @@ export const searchWorksTool = tool('datacite_search_works', {
           'Expected a two-letter ISO 3166-1 alpha-2 code such as DE or US; alpha-3 codes and country names match nothing upstream.',
         ),
     ).describe(
-      'Current or formerly assigned ISO 3166 alpha-2 country of a creator or contributor affiliation, plus XK; any case (DE, us). UK aliases to GB with a notice. Unassigned codes, alpha-3 codes and names are rejected.',
+      'Current or formerly assigned ISO 3166 alpha-2 country of a creator or contributor affiliation, plus XK; any case (DE, us). UK aliases to GB with a notice. Unassigned codes, alpha-3 codes and names are rejected. Matches mostly works whose affiliation carries an identifier such as a ROR ID; affiliation by name reaches the others.',
     ),
     funder: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
       'A funder ROR ID, Crossref Funder ID (10.13039/100000001 or bare digits without a leading zero), or accent-sensitive name. The DOI accepts doi:, info:doi/, %2F for the separator, and HTTP(S) doi.org or dx.doi.org URLs with an optional trailing slash. All name tokens must appear in one funding reference. Includes apostrophe variants when they fit.',
@@ -381,13 +481,16 @@ export const searchWorksTool = tool('datacite_search_works', {
       enumish(FIELD_OF_SCIENCE_IDS, resolveFieldOfScience),
       10,
     ).describe(
-      'OECD Fields of Science ids or labels (any match), e.g. computer_and_information_sciences or "Earth and related environmental sciences". List: datacite_list_reference topic fields_of_science.',
+      'OECD Fields of Science ids or labels (any match), e.g. computer_and_information_sciences or "Earth and related environmental sciences". Matches only works carrying a Fields of Science subject (under 10% of DataCite works); text or subject reaches the others. List: datacite_list_reference topic fields_of_science.',
     ),
     repository_ids: optionalArray(repositoryIdString(), 10).describe(
       'Repository ids (any match), shaped provider.repository — e.g. dryad.dryad or cern.zenodo — as datacite_search_repositories returns them in repositoryId. Any case.',
     ),
     provider_ids: optionalArray(providerIdString(), 10).describe(
-      'Provider ids (any match), e.g. dryad — the providerId datacite_search_repositories returns. Any case.',
+      'Provider ids (any match), e.g. dryad — the providerId datacite_search_repositories returns (search there by provider_name to find one). Any case.',
+    ),
+    certificates: optionalArray(enumish(CERTIFICATE_IDS, resolveCertificate), 7).describe(
+      'Repository certificates (any match): CoreTrustSeal, WDS, DSA, DINI, RatSWD, CLARIN, DIN 31644; any case or separator. Few DataCite accounts list a certificate, so an unlisted repository is not necessarily uncertified. List: datacite_list_reference topic certificates.',
     ),
     licenses: optionalArray(
       z
@@ -409,7 +512,9 @@ export const searchWorksTool = tool('datacite_search_works', {
           /^\s*[A-Za-z]{2}\s*$/,
           'Expected a two-letter ISO 639-1 code such as en or de; three-letter codes and language names are not matched.',
         ),
-    ).describe('ISO 639-1 language code of the work, any case (en, de).'),
+    ).describe(
+      'ISO 639-1 language code of the work, any case (en, de). Matches only works that deposit a language (roughly half do not); omit unless language itself is the question.',
+    ),
     place: optionalString(z.string().max(MAX_CHARS.phrase)).describe(
       'An accent-sensitive place name, matched anywhere inside deposited place names, so India also matches Indiana. Includes hyphen and en dash variants when they fit. Tried as typed, in lowercase, in uppercase, with every word capitalized, with every word capitalized except non-initial connectors (of, the, and, de, la, del, da, von, van), and with the first word capitalized. For one exact, case-sensitive name, use query geoLocations.geoLocationPlace:"Svalbard" instead.',
     ),
@@ -517,6 +622,12 @@ export const searchWorksTool = tool('datacite_search_works', {
               .describe('All mapped funding references when requested.'),
             withdrawal: withdrawalSchema,
             publicationYear: z.number().optional().describe('Publication year.'),
+            issued: z
+              .string()
+              .optional()
+              .describe(
+                'First informative deposited Issued date verbatim (e.g. YYYY-MM-DD, YYYY-MM, ISO 8601 timestamp, date range, or a year differing from publicationYear); absent when not deposited or identical to publicationYear.',
+              ),
             resourceTypeGeneral: z
               .string()
               .optional()
@@ -570,7 +681,7 @@ export const searchWorksTool = tool('datacite_search_works', {
               .string()
               .optional()
               .describe(
-                'When the DOI record was created in DataCite (ISO 8601); the newest and oldest sorts and cursor walks order by it.',
+                "When DataCite created the DOI record (ISO 8601), not the work's publication or issue date (see issued and publicationYear); the newest and oldest sorts and cursor walks order by it.",
               ),
             landingUrl: z.string().optional().describe('Landing page URL.'),
             descriptionSnippet: z
@@ -717,7 +828,7 @@ export const searchWorksTool = tool('datacite_search_works', {
       clauses.push(clause);
       applied[filter] = clause;
     };
-    const query = input.query ? singleLine(input.query) : undefined;
+    const query = input.query ? singleLine(input.query) || undefined : undefined;
     const doi = input.text ? normalizeDoi(input.text) : undefined;
     const text = input.text ? escapeQueryText(doi ?? input.text) : undefined;
     if (input.text !== undefined && text === '') {
@@ -932,6 +1043,11 @@ export const searchWorksTool = tool('datacite_search_works', {
       addClause('provider_ids', providerIdsClause(providerIds));
     }
 
+    if (input.certificates) {
+      filters.certificates = [...new Set(input.certificates)];
+      applied.certificates = `certificate=${filters.certificates.join(',')}`;
+    }
+
     if (input.licenses) {
       filters.licenses = [...new Set(input.licenses.map((l) => l.toLowerCase()))];
       applied.licenses = `license=${filters.licenses.join(',')}`;
@@ -987,7 +1103,7 @@ export const searchWorksTool = tool('datacite_search_works', {
         .map(([side]) => side);
       throw ctx.fail(
         'invalid_filter',
-        `bbox has no ${new Intl.ListFormat('en', { type: 'disjunction' }).format(missing)}; a box needs west, south, east, and north.`,
+        `bbox has no ${OR_LIST.format(missing)}; a box needs west, south, east, and north.`,
         {
           field: `bbox.${missing[0]}`,
           recovery: {
@@ -1195,7 +1311,21 @@ export const searchWorksTool = tool('datacite_search_works', {
           )
         : ctx.fail('request_too_long', message, data);
     }
-    const list = await getDataCiteService().searchWorks(request, ctx);
+    const timeoutHint = workSearchTimeoutHint({
+      hasBbox: bbox !== undefined,
+      hasInclude: Boolean(input.include?.length),
+      hasOtherFilters: Object.keys(appliedFilters).some(
+        (key) => key !== 'place' && key !== 'bbox' && key !== 'published',
+      ),
+      hasPlace: place !== undefined,
+      hasQuery: query !== undefined,
+      hasText: text !== undefined,
+      includeFacets: input.include_facets,
+      limit,
+      ...(input.published_from !== undefined && { publishedFrom: input.published_from }),
+      ...(input.published_to !== undefined && { publishedTo: input.published_to }),
+    });
+    const list = await getDataCiteService().searchWorks(request, ctx, timeoutHint);
     const total = list.meta.total ?? 0;
     ctx.enrich.total(total);
 
@@ -1295,6 +1425,15 @@ export const searchWorksTool = tool('datacite_search_works', {
           'bbox matches only works that deposit coordinates (a point, box, or polygon). Reversed deposited longitude bounds entirely east or entirely west of zero can be missed. place reaches works that name a place without coordinates.',
         );
       }
+      if (filters.minCitations !== undefined) {
+        const countLabel =
+          filters.minCitations === 1
+            ? '1 recorded citation'
+            : `${num(filters.minCitations)} recorded citations`;
+        notices.push(
+          `No matching work has at least ${countLabel}; most works have few or none — try lowering min_citations or using sort: most_cited.`,
+        );
+      }
       if (Object.keys(appliedFilters).length >= 3) {
         notices.push(
           'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
@@ -1343,7 +1482,7 @@ export const searchWorksTool = tool('datacite_search_works', {
           ? `${w.creators.map(flattenInline).join('; ')}${w.creatorCount > w.creators.length ? ` +${num(w.creatorCount - w.creators.length)} more` : ''}`
           : 'Not available';
       lines.push(
-        `- **DOI:** ${flattenInline(w.doi)} · **Year:** ${orNA(w.publicationYear)} · **Type:** ${orNA(w.resourceTypeGeneral)}${w.resourceType ? ` (${flattenInline(w.resourceType)})` : ''} · **Version:** ${orNA(w.version)} · **Created:** ${orNA(w.created)}`,
+        `- **DOI:** ${flattenInline(w.doi)} · **Year:** ${orNA(w.publicationYear)}${w.issued ? ` · **Issued:** ${flattenInline(w.issued)}` : ''} · **Type:** ${orNA(w.resourceTypeGeneral)}${w.resourceType ? ` (${flattenInline(w.resourceType)})` : ''} · **Version:** ${orNA(w.version)} · **Created:** ${orNA(w.created)}`,
         `- **Repository:** ${repository} · **Publisher:** ${orNA(w.publisher)}`,
         `- **Licenses:** ${w.licenses.length > 0 ? w.licenses.map(flattenInline).join(', ') : 'no license id'} · **Citations:** ${numOrNA(w.citationCount)} · **Views:** ${numOrNA(w.viewCount)} · **Downloads:** ${numOrNA(w.downloadCount)} · **Versions:** ${numOrNA(w.versionCount)}`,
         ...(w.rightsUris ? [`- **Rights URIs:** ${w.rightsUris.map(urlLink).join(', ')}`] : []),

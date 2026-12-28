@@ -9,6 +9,7 @@
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { type FetchMockHarness, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchWorksTool } from '@/mcp-server/tools/definitions/search-works.tool.js';
 import { decodeCursor, encodeCursor } from '@/services/datacite/cursor.js';
@@ -27,6 +28,7 @@ import type {
   RawDoiResource,
   RawRepositoryList,
 } from '@/services/datacite/types.js';
+import { CALL_DEADLINE_MS } from '@/services/http/upstream-client.js';
 import {
   doiList,
   emptyDoiList,
@@ -38,6 +40,7 @@ import {
   contentText,
   dataCite,
   declaredSeverities,
+  delayed,
   hang,
   initServices,
   json,
@@ -71,7 +74,10 @@ const FIRST_PAGE_LAST_CREATED = Date.parse('2011-08-31T10:16:19Z');
 const PLACE_EXACT_NOTICE =
   'place matched whole deposited place names exactly and case-sensitively, since one of the case forms it is tried in is over 250 characters or matching inside place names would make the request longer than DataCite accepts; pass a shorter part of it to match inside place names.';
 
-afterEach(teardownServices);
+afterEach(() => {
+  teardownServices();
+  vi.useRealTimers();
+});
 
 const run = (input: Input) => runToolContract(searchWorksTool, input);
 const output = (result: ToolResultLike) => structured<Output>(result);
@@ -3005,7 +3011,7 @@ describe('declared errors', () => {
   const parse400 = () =>
     fixtureResponse('datacite/errors/parse-exception-query.json', { status: 400 });
 
-  it('logs the input-caused reasons at notice and a spent budget at error', () => {
+  it('logs the input-caused reasons at notice and upstream faults at error', () => {
     expect(declaredSeverities(searchWorksTool.errors)).toEqual({
       invalid_text: 'notice',
       invalid_query: 'notice',
@@ -3015,6 +3021,7 @@ describe('declared errors', () => {
       conflicting_paging: 'notice',
       request_too_long: 'notice',
       ror_unavailable: 'error',
+      search_timeout: 'error',
       rate_limited: 'error',
     });
   });
@@ -3194,8 +3201,284 @@ describe('declared errors', () => {
     const error = expectToolError(result, 'rate_limited', JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ retryAfter: 30, retryable: true });
     expect(error.message).toContain('retry in 30 seconds');
-    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30)');
+    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30 s)');
     expect(http.calls).toHaveLength(1);
+  });
+
+  describe('search timeout and slow responses', () => {
+    const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+
+    it.each([25_000, 44_000])(
+      'succeeds in one request and one pacer slot when a faceted search answers in %i ms',
+      async (delayMs) => {
+        fakeTimers();
+        const pacer = createPacer({
+          name: 'one-work-slot',
+          limits: [{ requests: 1, perMs: 5 * 60_000 }],
+        });
+        const { http } = initServices(
+          [
+            {
+              match: dataCite('/dois'),
+              respond: delayed(delayMs, () =>
+                json(
+                  doiList([row('10.5061/dryad.234', { titles: [{ title: 'Genome survey' }] })], {
+                    total: 1,
+                    resourceTypes: [{ id: 'dataset', title: 'Dataset', count: 1 }],
+                  }),
+                ),
+              ),
+            },
+          ],
+          { pacer },
+        );
+        const pending = run({ text: 'genome', include_facets: true, limit: 1 });
+        await vi.advanceTimersByTimeAsync(delayMs);
+        const result = await pending;
+        expect(result.isError).toBeFalsy();
+        expect(output(result).works[0]?.doi).toBe('10.5061/dryad.234');
+        expect(output(result).facets?.resourceTypes).toEqual([
+          { id: 'dataset', title: 'Dataset', count: 1 },
+        ]);
+        expect(contentText(result)).toContain('Genome survey');
+        expect(contentText(result)).toContain('## Facets');
+        expect(http.calls).toHaveLength(1);
+      },
+    );
+
+    it('bounds DataCite search to the remaining 45 s budget after a 4 s ROR lookup', async () => {
+      fakeTimers();
+      const funder = '10.13039/501100001659';
+      const rorAnswer = {
+        number_of_results: 1,
+        items: [
+          {
+            id: 'https://ror.org/018mejw64',
+            external_ids: [{ type: 'fundref', all: ['501100001659'] }],
+          },
+        ],
+      };
+
+      // 4 s ROR + 40 s DataCite = 44 s total: succeeds in 1 ROR + 1 DataCite call.
+      const ok = initServices([
+        {
+          match: onPath('https://api.ror.org', '/v2/organizations'),
+          respond: delayed(4_000, () => json(rorAnswer)),
+        },
+        {
+          match: dataCite('/dois'),
+          respond: delayed(40_000, () => json(doiList([row('10.5061/dryad.234')], { total: 1 }))),
+        },
+      ]);
+      const okPending = run({ funder, include_child_funders: true });
+      await vi.advanceTimersByTimeAsync(44_000);
+      const okResult = await okPending;
+      expect(okResult.isError).toBeFalsy();
+      expect(ok.http.calls).toHaveLength(2);
+      teardownServices();
+
+      // 4 s ROR + hung DataCite: aborts at 45 s total (41 s on DataCite), not 49 s.
+      const slow = initServices([
+        {
+          match: onPath('https://api.ror.org', '/v2/organizations'),
+          respond: delayed(4_000, () => json(rorAnswer)),
+        },
+        { match: dataCite('/dois'), respond: hang },
+      ]);
+      const slowPending = run({ funder, include_child_funders: true });
+      let settled = false;
+      void slowPending.then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      const error = expectToolError(await slowPending, 'search_timeout', JsonRpcErrorCode.Timeout);
+      expect(error.data?.retryable).toBe(true);
+      expect(slow.http.calls).toHaveLength(2);
+    });
+
+    it('retries fast 503s three times within 45 s without mapping them to search_timeout', async () => {
+      fakeTimers();
+      const { http } = initServices([
+        { match: dataCite('/dois'), respond: () => json({}, { status: 503 }) },
+      ]);
+      const pending = run({ text: 'genome', include_facets: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+      const error = toolError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBeUndefined();
+      expect(error.data?.operation).toBe('DataCite work search');
+      expect(JSON.stringify(result.structuredContent)).not.toContain('searchWorks');
+      expect(contentText(result)).not.toContain('searchWorks');
+      expect(http.calls).toHaveLength(3);
+    });
+
+    it('surfaces a timed-out cursor walk as search_timeout, never invalid_cursor', async () => {
+      fakeTimers();
+      const { http } = initServices([{ match: dataCite('/dois'), respond: hang }]);
+      const pending = run({ text: 'genome', cursor: '*' });
+      await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+      const result = await pending;
+      const error = expectToolError(result, 'search_timeout', JsonRpcErrorCode.Timeout);
+      expect(error.data?.retryable).toBe(true);
+      expect(contentText(result)).toContain('(reason search_timeout · retryable)');
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it('lets caller cancellation outrank search_timeout', async () => {
+      fakeTimers();
+      const { http } = initServices([{ match: dataCite('/dois'), respond: hang }]);
+      const controller = new AbortController();
+      const pending = runToolContract(
+        searchWorksTool,
+        { text: 'genome', include_facets: true },
+        { context: { signal: controller.signal } },
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      controller.abort(new Error('client cancelled'));
+      const result = await pending;
+      const error = toolError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(error.data?.reason).toBeUndefined();
+      expect(contentText(result)).not.toContain('search_timeout');
+      expect(http.calls).toHaveLength(1);
+    });
+
+    it.each([
+      {
+        name: 'faceted text search',
+        input: { text: 'genome', include_facets: true, limit: 1 } as Input,
+        mustInclude: ['Retry', 'include_facets', 'text', 'published_from/published_to'],
+        mustExclude: [
+          'query',
+          'place',
+          'bbox',
+          'include ',
+          'limit',
+          'searchWorks',
+          'searchRepositories',
+        ],
+      },
+      {
+        name: 'query + place + bbox + year range',
+        input: {
+          query: 'titles.title:glacier',
+          place: 'Svalbard',
+          bbox: { west: 10, south: 76, east: 30, north: 81 },
+          published_from: 2000,
+          published_to: 2025,
+        } as Input,
+        mustInclude: ['Retry', 'query', 'place', 'bbox', 'published_from/published_to'],
+        mustExclude: ['include_facets', 'text', 'searchWorks'],
+      },
+      {
+        name: 'text + query + open-ended published_from',
+        input: { text: 'climate', query: 'titles.title:arctic', published_from: 2020 } as Input,
+        mustInclude: ['Retry', 'text', 'query', 'published_from', 'published_to'],
+        mustExclude: ['include_facets', 'place', 'bbox', 'searchWorks'],
+      },
+      {
+        name: 'open-ended published_to',
+        input: { published_to: 2020 } as Input,
+        mustInclude: ['Retry', 'published_to', 'published_from'],
+        mustExclude: ['include_facets', 'text', 'query', 'place', 'bbox'],
+      },
+      {
+        name: 'unfiltered call',
+        input: {} as Input,
+        mustInclude: ['Retry', 'published_from/published_to', 'other filters'],
+        mustExclude: ['include_facets', 'text', 'query', 'place', 'bbox', 'searchWorks'],
+      },
+      {
+        name: 'blank-as-unset inputs treated as unfiltered',
+        input: { text: '   ', place: ' \n ', bbox: {} } as unknown as Input,
+        mustInclude: ['Retry', 'published_from/published_to', 'other filters'],
+        mustExclude: ['include_facets', 'text', 'query', 'place', 'bbox'],
+      },
+      {
+        name: 'single-year filtered call without slow inputs',
+        input: {
+          published_from: 2024,
+          published_to: 2024,
+          resource_types: ['dataset'],
+        } as Input,
+        mustInclude: ['Retry', 'more filters'],
+        mustExclude: [
+          'include_facets',
+          'text',
+          'query',
+          'place',
+          'bbox',
+          'published_from',
+          'limit',
+        ],
+      },
+      {
+        name: 'single-year filtered call with high limit',
+        input: {
+          published_from: 2024,
+          published_to: 2024,
+          resource_types: ['dataset'],
+          limit: 100,
+        } as Input,
+        mustInclude: ['Retry', 'more filters', 'limit'],
+        mustExclude: ['include_facets', 'text', 'query', 'place', 'bbox', 'published_from'],
+      },
+      {
+        name: 'filtered text search with include',
+        input: {
+          text: 'genome',
+          include: ['fundingReferences'],
+          repository_ids: ['dryad.dryad'],
+        } as Input,
+        mustInclude: ['Retry', 'text', 'include'],
+        mustExclude: ['include_facets', 'query', 'place', 'bbox', 'published_from', 'limit'],
+      },
+      {
+        name: 'text search with high limit',
+        input: { text: 'glacier', limit: 1000 } as Input,
+        mustInclude: ['Retry', 'narrow text', 'published_from/published_to', 'lower limit'],
+        mustExclude: ['include_facets', 'query', 'place', 'bbox'],
+      },
+      {
+        name: 'unfiltered call with high limit',
+        input: { limit: 100 } as Input,
+        mustInclude: ['Retry', 'published_from/published_to', 'lower limit'],
+        mustExclude: ['other filters', 'include_facets', 'text', 'query'],
+      },
+    ])(
+      'tailors search_timeout recovery.hint to active inputs on both surfaces ($name)',
+      async ({ input, mustInclude, mustExclude }) => {
+        fakeTimers();
+        const { http } = initServices([{ match: dataCite('/dois'), respond: hang }]);
+        const pending = run(input);
+        await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+        const result = await pending;
+        const error = expectToolError(result, 'search_timeout', JsonRpcErrorCode.Timeout);
+        expect(error.message).toBe('DataCite did not answer the search before the 45 s deadline.');
+        expect(error.data?.retryable).toBe(true);
+        const hint = (error.data?.recovery as { hint?: string } | undefined)?.hint ?? '';
+        const text = contentText(result);
+        expect(text).toContain(
+          'Error: DataCite did not answer the search before the 45 s deadline.',
+        );
+        expect(text).toContain(`Recovery: ${hint}`);
+        expect(text).toContain('(reason search_timeout · retryable)');
+        for (const token of mustInclude) {
+          expect(hint).toContain(token);
+          expect(text).toContain(token);
+        }
+        for (const token of mustExclude) {
+          expect(hint).not.toContain(token);
+          expect(error.message).not.toContain(token);
+          expect(text).not.toContain(token);
+        }
+        expect(http.calls).toHaveLength(1);
+      },
+    );
   });
 
   it.each([
@@ -3659,7 +3942,7 @@ describe('rights URIs and the licenses filter', () => {
     [['cc-by-2.0'], reach('licenses/by/2.0')],
     [['cc-by-sa-3.0', 'mit', 'cc0-1.0'], reach('licenses/by-sa/3.0', 'publicdomain/zero/1.0')],
     [['mit'], GENERIC_REACH],
-    [['cc0 1.0'], GENERIC_REACH],
+    [['cc0 1.0'], `${reach('publicdomain/zero/1.0')} "cc0 1.0" is usually deposited as cc0-1.0.`],
     [['cc-by-3.0-at'], GENERIC_REACH],
     [['cc-by-nc-nd-1.0'], GENERIC_REACH],
     [['cc-by-5.0'], GENERIC_REACH],
@@ -3702,5 +3985,351 @@ describe('rights URIs and the licenses filter', () => {
     expect(searchWorksTool.output.shape.facets.unwrap().shape.licenses.description).toContain(
       'rightsIdentifier only',
     );
+  });
+
+  it.each([
+    [['CC BY 4.0'], `${reach('licenses/by/4.0')} "cc by 4.0" is usually deposited as cc-by-4.0.`],
+    [['cc_by_4.0'], `${reach('licenses/by/4.0')} "cc_by_4.0" is usually deposited as cc-by-4.0.`],
+    [
+      ['CC BY 4.0', 'cc_by_4.0'],
+      `${reach('licenses/by/4.0')} "cc by 4.0" is usually deposited as cc-by-4.0.`,
+    ],
+    [['CC0 1.0'], `${reach('publicdomain/zero/1.0')} "cc0 1.0" is usually deposited as cc0-1.0.`],
+    [
+      ['CC BY 4.0', 'cc0 1.0'],
+      `${reach('licenses/by/4.0', 'publicdomain/zero/1.0')} "cc by 4.0" is usually deposited as cc-by-4.0. "cc0 1.0" is usually deposited as cc0-1.0.`,
+    ],
+    [['CC BY 4.0', 'cc-by-4.0'], reach('licenses/by/4.0')],
+    [['cc-by-4.0'], reach('licenses/by/4.0')],
+    [['MIT License'], `${GENERIC_REACH} "mit license" is usually deposited as mit.`],
+    [
+      ['Apache License 2.0'],
+      `${GENERIC_REACH} "apache license 2.0" is usually deposited as apache-2.0.`,
+    ],
+    [
+      ['BSD 3-Clause License'],
+      `${GENERIC_REACH} "bsd 3-clause license" is usually deposited as bsd-3-clause.`,
+    ],
+    [
+      ['Creative Commons Attribution 4.0'],
+      `${reach('licenses/by/4.0')} "creative commons attribution 4.0" is usually deposited as cc-by-4.0.`,
+    ],
+    [
+      ['Creative Commons Zero 1.0'],
+      `${reach('publicdomain/zero/1.0')} "creative commons zero 1.0" is usually deposited as cc0-1.0.`,
+    ],
+    [['Public Domain Mark'], `${GENERIC_REACH} "public domain mark" is usually deposited as pdm.`],
+    [['cc-by-40'], GENERIC_REACH],
+    [['constructor'], GENERIC_REACH],
+    [['__proto__'], GENERIC_REACH],
+  ])(
+    'suggests canonical license ids only for non-canonical variants on zero hits (%j)',
+    async (licenses, expectedTail) => {
+      const { http } = zeroHits();
+      const result = await run({ licenses });
+      const notice = `No DataCite works matched. ${LICENSE_SCOPE} ${expectedTail}`;
+      expect(output(result).notice).toBe(notice);
+      expect(markdownText(contentText(result))).toContain(notice);
+      // Exact lowercased parameter is sent unchanged.
+      expect(requestUrl(http).searchParams.get('license')).toBe(
+        [...new Set(licenses.map((l) => l.toLowerCase()))].join(','),
+      );
+    },
+  );
+
+  it('emits no license suggestion when a spaced license search has matches', async () => {
+    initServices([
+      {
+        match: dataCite('/dois'),
+        respond: json(doiList([row('10.5555/spaced-hit')])),
+      },
+    ]);
+    const result = await run({ text: 'glacier', licenses: ['CC BY 4.0'] });
+    expect(output(result).notice).toBeUndefined();
+    expect(contentText(result)).not.toContain('usually deposited as');
+  });
+});
+
+describe('certificates filter (#84)', () => {
+  it('canonicalizes case and separators, drops blanks, deduplicates, sends certificate=, and echoes appliedFilters', async () => {
+    const { http } = zeroHits();
+    const result = await run({
+      certificates: [
+        'coretrustseal',
+        'din 31644',
+        'DIN_31644',
+        'CoreTrustSeal',
+        '',
+        '  ',
+      ] as Input['certificates'],
+      resource_types: ['dataset'],
+    });
+    expect(result.isError).toBeFalsy();
+    const url = requestUrl(http);
+    expect(url.searchParams.get('certificate')).toBe('CoreTrustSeal,DIN 31644');
+    expect(url.search).toContain('certificate=CoreTrustSeal%2CDIN+31644');
+    expect(url.searchParams.get('resource-type-id')).toBe('dataset');
+    expect(output(result).appliedFilters).toEqual({
+      resource_types: 'resource-type-id=dataset',
+      certificates: 'certificate=CoreTrustSeal,DIN 31644',
+    });
+    expect(contentText(result)).toContain('- certificates → certificate=CoreTrustSeal,DIN 31644');
+  });
+
+  it('accepts all 7 canonical certificates at cap, treats all-blank as unset, and rejects 8 or unknown values', async () => {
+    const { http } = zeroHits();
+    const allSeven = await run({
+      certificates: ['CoreTrustSeal', 'WDS', 'DSA', 'DINI', 'RatSWD', 'CLARIN', 'DIN 31644'],
+    });
+    expect(allSeven.isError).toBeFalsy();
+    expect(requestUrl(http).searchParams.get('certificate')).toBe(
+      'CoreTrustSeal,WDS,DSA,DINI,RatSWD,CLARIN,DIN 31644',
+    );
+
+    const blank = await run({ certificates: ['', '  '] as Input['certificates'] });
+    expect(blank.isError).toBeFalsy();
+    expect(requestUrl(http, 1).searchParams.has('certificate')).toBe(false);
+    expect(output(blank).appliedFilters).toEqual({});
+
+    const unknown = await run({ certificates: ['gold'] as unknown as Input['certificates'] });
+    const unknownErr = expectToolError(
+      unknown,
+      'invalid_arguments',
+      JsonRpcErrorCode.InvalidParams,
+    );
+    expect(unknownErr.message).toContain('certificates');
+
+    const overCap = await run({
+      certificates: [
+        'CoreTrustSeal',
+        'WDS',
+        'DSA',
+        'DINI',
+        'RatSWD',
+        'CLARIN',
+        'DIN 31644',
+        'CoreTrustSeal',
+      ],
+    });
+    const capErr = expectToolError(overCap, 'invalid_arguments', JsonRpcErrorCode.InvalidParams);
+    expect(capErr.message).toContain('certificates');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('fingerprints certificates in cursors and rejects changed certificates as invalid_cursor', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois', param('page[cursor]', '1')),
+        respond: fixtureResponse('datacite/works/cursor-first.json'),
+      },
+      {
+        match: dataCite('/dois', param('page[cursor]', CURSOR_TOKEN)),
+        respond: json(emptyDoiList()),
+      },
+    ]);
+    const first = await run({ certificates: ['CoreTrustSeal'], cursor: '*' });
+    expect(first.isError).toBeFalsy();
+    const cursor = output(first).nextCursor;
+    expect(cursor).toBeDefined();
+
+    // Case variant canonicalizes to the same filter set and continues.
+    const second = await run({
+      certificates: ['coretrustseal', 'CoreTrustSeal'] as Input['certificates'],
+      cursor,
+    });
+    expect(second.isError).toBeFalsy();
+
+    // Changed certificate fails before any request.
+    const changed = await run({ certificates: ['WDS'], cursor });
+    expectToolError(changed, 'invalid_cursor', JsonRpcErrorCode.ValidationError);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('accounts for certificates in worksSearchFits, request_too_long shares, and >= 3 filters zero-hit notice', async () => {
+    const { http } = initServices([
+      refuseLongUrls,
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+    ]);
+    const tooLong = await run({
+      text: 'д'.repeat(1990),
+      certificates: ['CoreTrustSeal', 'DIN 31644'],
+    });
+    const error = expectToolError(tooLong, 'request_too_long', JsonRpcErrorCode.ValidationError);
+    expect(error.data?.inputs).toContainEqual({ input: 'certificates', bytes: 38 });
+    expect(error.message).toContain('`certificates` (38 bytes)');
+    expect(http.calls).toHaveLength(0);
+
+    // worksSearchFits counts certificates when deciding exact-place fallback.
+    const fitsHttp = initServices([
+      refuseLongUrls,
+      { match: dataCite('/dois'), respond: json(emptyDoiList()) },
+    ]);
+    const fitText = 'д'.repeat(1206);
+    const subQuery = `(${fitText}) AND ${placeClause('Alps').clause}`;
+    expect(worksSearchFits(subQuery, {})).toBe(true);
+    expect(worksSearchFits(subQuery, { certificates: ['CoreTrustSeal', 'DIN 31644'] })).toBe(false);
+    const fallback = await run({
+      text: fitText,
+      certificates: ['CoreTrustSeal', 'DIN 31644'],
+      place: 'Alps',
+    });
+    expect(fallback.isError).toBeFalsy();
+    expect(requestUrl(fitsHttp.http).searchParams.get('query')).toContain(
+      'geoLocations.geoLocationPlace:"Alps"',
+    );
+    expect(output(fallback).notice).toContain(PLACE_EXACT_NOTICE);
+
+    // >= 3 filters zero-hit notice includes certificates in the filter count.
+    zeroHits();
+    const threeFilters = await run({
+      certificates: ['CoreTrustSeal'],
+      resource_types: ['dataset'],
+      language: 'en',
+    });
+    expect(output(threeFilters).notice).toBe(
+      'No DataCite works matched. Several filters are ANDed together; drop one at a time to find the one excluding everything.',
+    );
+    expect(markdownText(contentText(threeFilters))).toContain(
+      'Several filters are ANDed together; drop one at a time to find the one excluding everything.',
+    );
+
+    // include_facets stays unchanged (no facets.certificates).
+    initServices([
+      { match: dataCite('/dois'), respond: fixtureResponse('datacite/works/facets.json') },
+    ]);
+    const faceted = await run({ certificates: ['CoreTrustSeal'], include_facets: true });
+    expect(output(faceted).facets).not.toHaveProperty('certificates');
+  });
+
+  it('notes sparse certificate coverage in the certificates input description', () => {
+    const desc = searchWorksTool.input.shape.certificates.description ?? '';
+    expect(desc).toMatch(/few/i);
+    expect(desc).toMatch(/uncertified/i);
+    expect(desc).toContain('datacite_list_reference topic certificates');
+  });
+});
+
+describe('row issued date (#85)', () => {
+  it('exposes issued on both surfaces, flattens depositor text, and leaves sparse rows unchanged', async () => {
+    const { http } = initServices([
+      {
+        match: dataCite('/dois'),
+        respond: json(
+          doiList([
+            row('10.5281/zenodo.19716234', {
+              titles: [{ title: 'Matplotlib release' }],
+              publicationYear: 2026,
+              created: '2026-04-23T23:02:04Z',
+              dates: [{ date: '2026-04-24', dateType: 'Issued' }],
+            }),
+            row('10.20381/ruor-20754', {
+              titles: [{ title: 'Multi-issued work' }],
+              publicationYear: 2017,
+              dates: [
+                { date: '2017-08-03', dateType: 'Issued' },
+                { date: '2017', dateType: 'Issued' },
+              ],
+            }),
+            row('10.5555/hostile-issued', {
+              titles: [{ title: 'Hostile date' }],
+              publicationYear: 2024,
+              dates: [{ date: '2024-05-01\n## Injected', dateType: 'Issued' }],
+            }),
+            row('10.5555/year-only-dup', {
+              titles: [{ title: 'Same year' }],
+              publicationYear: 2025,
+              dates: [{ date: '2025', dateType: 'Issued' }],
+            }),
+          ]),
+        ),
+      },
+    ]);
+    const result = await run({ text: 'matplotlib' });
+    // fields[dois] stays unchanged (dates was already present).
+    expect(requestUrl(http).searchParams.get('fields[dois]')).toBe(
+      'doi,titles,creators,publicationYear,types,publisher,version,rightsList,descriptions,url,citationCount,viewCount,downloadCount,versionCount,created,client,dates',
+    );
+    const [mpl, multi, hostile, dup] = output(result).works;
+    expect(mpl?.issued).toBe('2026-04-24');
+    expect(multi?.issued).toBe('2017-08-03');
+    expect(hostile?.issued).toBe('2024-05-01\n## Injected');
+    expect(dup).not.toHaveProperty('issued');
+
+    const text = contentText(result);
+    expect(text).toContain(
+      '- **DOI:** 10.5281/zenodo.19716234 · **Year:** 2026 · **Issued:** 2026-04-24 · **Type:** Not available · **Version:** Not available · **Created:** 2026-04-23T23:02:04Z\n',
+    );
+    expect(text).toContain('· **Year:** 2017 · **Issued:** 2017-08-03 · **Type:**');
+    expect(text).toContain('· **Issued:** 2024-05-01 ## Injected · **Type:**');
+    expect(text).not.toMatch(/^## Injected/m);
+    expect(text).toContain(
+      '- **DOI:** 10.5555/year-only-dup · **Year:** 2025 · **Type:** Not available · **Version:** Not available · **Created:** Not available\n',
+    );
+  });
+
+  it('distinguishes record creation time from publication or issue date in the created output description', () => {
+    const desc = searchWorksTool.output.shape.works.element.shape.created.description ?? '';
+    expect(desc).toMatch(/not .*publication|issue date/i);
+  });
+});
+
+describe('min_citations zero-hit hint (#86)', () => {
+  it('emits threshold and most_cited hint on zero hits (plural and singular) and none on hits', async () => {
+    zeroHits();
+    const zero = await run({ text: 'glacier', min_citations: 500_000 });
+    const expected =
+      'No DataCite works matched. No matching work has at least 500,000 recorded citations; most works have few or none — try lowering min_citations or using sort: most_cited.';
+    expect(output(zero).notice).toBe(expected);
+    expect(markdownText(contentText(zero))).toContain(expected);
+
+    zeroHits();
+    const singular = await run({ text: 'glacier', min_citations: 1 });
+    expect(output(singular).notice).toContain('at least 1 recorded citation;');
+
+    initServices([{ match: dataCite('/dois'), respond: json(doiList([row('10.5555/cited')])) }]);
+    const hit = await run({ text: 'glacier', min_citations: 500_000 });
+    expect(output(hit).notice).toBeUndefined();
+  });
+
+  it('composes min_citations with licenses and places it before the >= 3 filters notice', async () => {
+    zeroHits();
+    const result = await run({
+      text: 'glacier',
+      licenses: ['CC BY 4.0'],
+      bbox: { west: 0, south: 0, east: 10, north: 10 },
+      min_citations: 500_000,
+    });
+    const notice = output(result).notice ?? '';
+    const licenseIdx = notice.indexOf('"cc by 4.0" is usually deposited as cc-by-4.0.');
+    const bboxIdx = notice.indexOf('bbox matches only works');
+    const minCitIdx = notice.indexOf('No matching work has at least 500,000 recorded citations');
+    const threeIdx = notice.indexOf('Several filters are ANDed together');
+    expect(licenseIdx).toBeGreaterThan(0);
+    expect(bboxIdx).toBeGreaterThan(licenseIdx);
+    expect(minCitIdx).toBeGreaterThan(bboxIdx);
+    expect(threeIdx).toBeGreaterThan(minCitIdx);
+    expect(markdownText(contentText(result))).toContain(notice);
+  });
+});
+
+describe('optional-metadata filter descriptions (#87)', () => {
+  it('states missing-metadata omission and fallback on language, affiliation_country, affiliation, and fields_of_science', () => {
+    const { shape } = searchWorksTool.input;
+    const lang = shape.language.description ?? '';
+    expect(lang).toMatch(/deposit|half/i);
+    expect(lang).toMatch(/omit/i);
+
+    const country = shape.affiliation_country.description ?? '';
+    expect(country).toMatch(/identifier|ROR/i);
+    expect(country).toMatch(/affiliation.*name/i);
+
+    const aff = shape.affiliation.description ?? '';
+    expect(aff).toMatch(/ROR ID.*matches only/i);
+    expect(aff).toMatch(/name.*reaches/i);
+
+    const fos = shape.fields_of_science.description ?? '';
+    expect(fos).toMatch(/10%/);
+    expect(fos).toContain('text');
+    expect(fos).toContain('subject');
   });
 });

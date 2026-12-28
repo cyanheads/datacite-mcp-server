@@ -87,6 +87,7 @@ const CASES: BoundCase[] = [
   { tool: searchRepositoriesTool, field: 'query', max: 2000, value: letters },
   { tool: searchRepositoriesTool, field: 'software', max: 500, value: letters },
   { tool: searchRepositoriesTool, field: 'provider_id', max: 100, value: letters },
+  { tool: searchRepositoriesTool, field: 'provider_name', max: 500, value: letters },
   {
     tool: searchRepositoriesTool,
     field: 'repository_ids',

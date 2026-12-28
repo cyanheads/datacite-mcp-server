@@ -8,7 +8,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getDataCiteService } from '@/services/datacite/datacite-service.js';
-import { mapWork } from '@/services/datacite/mappers.js';
+import { mapWork, type OverTime } from '@/services/datacite/mappers.js';
 import { normalizeDoi } from '@/services/datacite/normalize.js';
 import { getRegistrationAgencyService } from '@/services/doi-ra/doi-ra-service.js';
 import { buildResolver } from '@/services/reference/lookup.js';
@@ -76,6 +76,7 @@ const found = (description: string) => `${description} Found arm only.`;
 /** A relation_types value as the input takes it back: vocabulary ids only, so nothing to escape. */
 const typesArg = (types: readonly string[]) => `[${types.map((t) => `"${t}"`).join(', ')}]`;
 const recordLists = [
+  'contentUrls',
   'creators',
   'contributors',
   'relatedIdentifiers',
@@ -83,6 +84,7 @@ const recordLists = [
   'fundingReferences',
   'relatedItems',
   'geoLocations',
+  'sizes',
 ] as const;
 const resolveList = buildResolver(recordLists.map((id) => ({ id })));
 
@@ -109,23 +111,27 @@ const resolveSection = buildResolver(recordSections.map((id) => ({ id })));
 /** The group each gated output field belongs to; a field outside the map always returns. */
 const SECTION_OF_FIELD = new Map<string, RecordSection>([
   ...recordSections.map((section) => [section, section] as const),
+  ['formatCounts', 'formats'],
   ['relatedIdentifierCounts', 'relatedIdentifiers'],
 ]);
+
+/** True when a field belongs to an included section or is outside `sections` (always returned). */
+const isFieldKept = (field: string, kept: ReadonlySet<string>): boolean => {
+  const section = SECTION_OF_FIELD.get(field);
+  return section === undefined || kept.has(section);
+};
 
 /** The mapped record without the fields of the groups `kept` leaves out. Filtering is local: the upstream request and its cache entry are the full record's. */
 function withSections<T extends object>(work: T, kept: ReadonlySet<string>): Partial<T> {
   return Object.fromEntries(
-    Object.entries(work).filter(([field]) => {
-      const section = SECTION_OF_FIELD.get(field);
-      return section === undefined || kept.has(section);
-    }),
+    Object.entries(work).filter(([field]) => isFieldKept(field, kept)),
   ) as Partial<T>;
 }
 
 export const getWorkTool = tool('datacite_get_work', {
   title: 'Get DataCite work',
   description:
-    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, the REST container (published venue), related identifiers with their relation types, related items (e.g. a journal or book, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. Deposited withdrawal markers and IsObsoletedBy assertions always return, regardless of sections or paging. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
+    'Fetch the full deposited DataCite metadata for one DOI: titles, creators and contributors with ORCID iDs and ROR affiliations, publisher, dates, version, subjects, descriptions, funding, geolocations, rights, sizes and formats, the REST container (published venue), related identifiers with their relation types, related items (e.g. a journal or book, with volume, issue, pages, and its own creators), repository and provider, and citation, reference, version, part, view, and download counts. Long lists are capped with exact list/offset continuation recipes; select a list to retrieve later entries without losing the other metadata, or relation_types to page only the related identifiers of chosen relation types. sections returns only the named record groups, such as creators or fundingReferences, beside the identity fields, skipping long descriptions. Set include_over_time to true to also fetch citations by year and repository-reported views and downloads by month (best-effort second lookup; cached separately and works alongside sections and paging). Deposited withdrawal markers and IsObsoletedBy assertions always return, regardless of sections or paging. datacite_trace_relations maps a bounded graph (at most 100 nodes and 1,000 edges). A DOI DataCite does not hold returns found: false naming the registration agency that does, or saying the DOI does not exist.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -184,8 +190,14 @@ export const getWorkTool = tool('datacite_get_work', {
       enumish(recordSections, resolveSection),
       recordSections.length,
     ).describe(
-      'Return only these record groups, any case: creators, contributors, container, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats, alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, record timestamps, withdrawal markers, and supersededBy assertions always return; list and relation_types add their own group. Omit for the full record.',
+      'Return only these record groups, any case: creators, contributors, container, dates, subjects, descriptions, fundingReferences, geoLocations, rights, sizes, formats (with formatCounts), alternateIdentifiers, relatedIdentifiers (with relatedIdentifierCounts), relatedItems. Titles, publisher, year, types, version, language, URLs, repository, counts, metadataLicense, record timestamps, withdrawal markers, and supersededBy assertions always return; list and relation_types add their own group when sectioned. Omit for the full record.',
     ),
+    include_over_time: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Also fetch per-year citations and per-month repository-reported views and downloads via a best-effort second lookup after the record is found. Default false; works alongside sections and list paging.',
+      ),
   }),
 
   output: z.object({
@@ -227,7 +239,11 @@ export const getWorkTool = tool('datacite_get_work', {
     contentUrls: z
       .array(z.string())
       .optional()
-      .describe(found('Direct content URLs, when deposited.')),
+      .describe(
+        found(
+          'Direct content URLs, up to 100; full count in truncatedLists by default or listPage when selected. Omitted when absent unless selected with list.',
+        ),
+      ),
     titles: z
       .array(
         z
@@ -463,8 +479,25 @@ export const getWorkTool = tool('datacite_get_work', {
     sizes: z
       .array(z.string())
       .optional()
-      .describe(found('Sizes as deposited, e.g. "2123413 bytes".')),
-    formats: z.array(z.string()).optional().describe(found('Formats as deposited.')),
+      .describe(
+        found(
+          'Sizes as deposited, e.g. "2123413 bytes", up to 100; full count in truncatedLists by default or listPage when selected.',
+        ),
+      ),
+    formats: z
+      .array(z.string())
+      .optional()
+      .describe(
+        found(
+          'Distinct trimmed non-blank formats in first-deposited order (exact case); occurrence counts in formatCounts.',
+        ),
+      ),
+    formatCounts: z
+      .record(z.string(), z.number())
+      .optional()
+      .describe(
+        found('Format → occurrence count across deposited formats; empty object when none.'),
+      ),
     alternateIdentifiers: z
       .array(
         z
@@ -594,6 +627,57 @@ export const getWorkTool = tool('datacite_get_work', {
     created: z.string().optional().describe(found('When the record was created.')),
     updated: z.string().optional().describe(found('When the record was last updated.')),
     schemaVersion: z.string().optional().describe(found('DataCite metadata schema version URI.')),
+    overTime: z
+      .object({
+        citations: z
+          .array(
+            z
+              .object({
+                year: z.number().describe('Four-digit calendar year of citing works.'),
+                total: z.number().describe('Citations recorded for this year.'),
+              })
+              .describe('One calendar year in the citation series.'),
+          )
+          .describe(
+            'Citations by year, ascending; an empty array means no yearly series was reported, not necessarily zero citations.',
+          ),
+        citationsWithoutYear: z
+          .number()
+          .optional()
+          .describe(
+            'Citations whose upstream year was missing, zero ("0000"), or invalid; omitted when zero.',
+          ),
+        views: z
+          .array(
+            z
+              .object({
+                yearMonth: z.string().describe('Calendar month in YYYY-MM format.'),
+                total: z.number().describe('Repository-reported views for this month.'),
+              })
+              .describe('One calendar month in the views series.'),
+          )
+          .describe(
+            'Repository-reported views by month, ascending; an empty array means no monthly series was reported, not zero use.',
+          ),
+        downloads: z
+          .array(
+            z
+              .object({
+                yearMonth: z.string().describe('Calendar month in YYYY-MM format.'),
+                total: z.number().describe('Repository-reported downloads for this month.'),
+              })
+              .describe('One calendar month in the downloads series.'),
+          )
+          .describe(
+            'Repository-reported downloads by month, ascending; an empty array means no monthly series was reported, not zero use.',
+          ),
+      })
+      .optional()
+      .describe(
+        found(
+          'Citations by year and repository-reported views and downloads by month when include_over_time is true; omitted when not requested or when the best-effort lookup degraded.',
+        ),
+      ),
     ...missFields,
   }),
 
@@ -602,7 +686,7 @@ export const getWorkTool = tool('datacite_get_work', {
       .string()
       .optional()
       .describe(
-        'Discloses omitted malformed polygon geometry; other valid geographic fields remain available.',
+        'Discloses omitted malformed polygon geometry or a degraded best-effort over-time lookup; other valid metadata remains available.',
       ),
     truncatedLists: z
       .array(
@@ -686,20 +770,41 @@ export const getWorkTool = tool('datacite_get_work', {
         ? { list, offset: input.offset ?? 0, ...(relationTypes && { relationTypes }) }
         : undefined,
     );
+    const notices: string[] = [];
     // A selected list (relation_types selects relatedIdentifiers) adds its group to the requested ones.
     const requested = input.sections;
     const sections = requested && recordSections.filter((s) => s === list || requested.includes(s));
     const kept = sections && new Set<string>(sections);
-    const shownLists = kept ? truncatedLists.filter((t) => kept.has(t.field)) : truncatedLists;
+    const shownLists = kept
+      ? truncatedLists.filter((t) => isFieldKept(t.field, kept))
+      : truncatedLists;
     if (shownLists.length > 0) ctx.enrich({ truncatedLists: shownLists });
-    if (omittedGeoLocationPolygons > 0 && (!kept || kept.has('geoLocations')))
-      ctx.enrich.notice(
+    if (omittedGeoLocationPolygons > 0 && (!kept || kept.has('geoLocations'))) {
+      notices.push(
         `${omittedGeoLocationPolygons} malformed geographic polygon(s) omitted because they contain incomplete or invalid coordinates; other valid geographic fields are retained.`,
       );
+    }
+    let overTime: OverTime | undefined;
+    if (input.include_over_time) {
+      const overTimeResult = await getDataCiteService().getOverTime(doi, ctx);
+      if (overTimeResult.ok) {
+        overTime = overTimeResult.overTime;
+      } else if (overTimeResult.reason === 'saturated') {
+        notices.push(
+          'Over-time series omitted: optional over-time lookups are at concurrency capacity right now; retry with include_over_time: true to fetch citations by year and views/downloads by month.',
+        );
+      } else {
+        notices.push(
+          'Over-time series omitted: DataCite did not return a usable single-DOI response for the optional over-time lookup; the main work record and aggregate counts remain intact.',
+        );
+      }
+    }
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
     return {
       found: true,
       doi,
       ...(kept ? withSections(work, kept) : work),
+      ...(overTime && { overTime }),
       ...(listPage && { listPage }),
       ...(sections && { sections }),
     };
@@ -906,12 +1011,40 @@ export const getWorkTool = tool('datacite_get_work', {
         lines.push(`- ${flattenInline(a.identifierType)}: ${flattenInline(a.identifier)}`);
       }
     }
-    if (result.sizes?.length || result.formats?.length) {
+    const formatCounts = new Map(Object.entries(result.formatCounts ?? {}));
+    const formats = [...new Set([...(result.formats ?? []), ...formatCounts.keys()])];
+    if (result.sizes?.length || formats.length > 0) {
       lines.push('', '## Sizes and formats');
       if (result.sizes?.length)
         lines.push(`**Sizes:** ${result.sizes.map(flattenInline).join(', ')}`);
-      if (result.formats?.length)
-        lines.push(`**Formats:** ${result.formats.map(flattenInline).join(', ')}`);
+      if (formats.length > 0) {
+        lines.push(
+          `**Formats:** ${formats
+            .map((format) => {
+              const count = formatCounts.get(format);
+              return count !== undefined
+                ? `${flattenInline(format)} (${num(count)})`
+                : flattenInline(format);
+            })
+            .join(', ')}`,
+        );
+      }
+    }
+    if (result.overTime) {
+      const ot = result.overTime;
+      lines.push('', '## Over time');
+      lines.push(
+        `- **Citations by year:** ${ot.citations.length > 0 ? ot.citations.map((e) => `${e.year}: ${num(e.total)}`).join(' · ') : 'no yearly series reported'}`,
+      );
+      if (ot.citationsWithoutYear !== undefined) {
+        lines.push(`- **Citations without year:** ${num(ot.citationsWithoutYear)}`);
+      }
+      lines.push(
+        `- **Views by month:** ${ot.views.length > 0 ? ot.views.map((e) => `${flattenInline(e.yearMonth)}: ${num(e.total)}`).join(' · ') : 'no monthly series reported'}`,
+      );
+      lines.push(
+        `- **Downloads by month:** ${ot.downloads.length > 0 ? ot.downloads.map((e) => `${flattenInline(e.yearMonth)}: ${num(e.total)}`).join(' · ') : 'no monthly series reported'}`,
+      );
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

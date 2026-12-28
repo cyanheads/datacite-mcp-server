@@ -220,12 +220,15 @@ describe('datacite_list_reference', () => {
     expect(text).toContain('relatedIdentifiers and relatedItems are indexed as flat lists');
   });
 
-  it('tells query writers to leave / bare, since DataCite escapes it and a pre-escaped \\/ fails', async () => {
+  it('scopes leaving / bare to datacite_search_works and requires \\/ on datacite_search_repositories', async () => {
     const result = await run('query_syntax');
     const reserved = output(result).notes.find((note) => note.startsWith('Reserved characters'));
     expect(reserved).toBeDefined();
     expect(reserved).not.toContain('\\ / must be escaped');
-    expect(reserved).toContain('Leave / bare');
+    expect(reserved).toContain('datacite_search_works');
+    expect(reserved).toContain('leave / bare');
+    expect(reserved).toContain('datacite_search_repositories');
+    expect(reserved).toContain('\\/');
     expect(contentText(result)).toContain(`- ${flattenInline(reserved ?? '')}`);
   });
 
@@ -261,6 +264,45 @@ describe('datacite_list_reference', () => {
       label: 'Nanotechnology',
       description: expect.stringContaining('"Nano-technology"'),
     });
+  });
+
+  it('names both work and repository search and sparse coverage on certificates on both surfaces', async () => {
+    const result = await run('certificates');
+    const { notes } = output(result);
+    const text = markdownText(contentText(result));
+    expect(
+      notes.some(
+        (note) =>
+          note.includes('datacite_search_works') && note.includes('datacite_search_repositories'),
+      ),
+    ).toBe(true);
+    expect(notes.some((note) => /few/i.test(note) && /uncertified/i.test(note))).toBe(true);
+    expect(text).toContain('datacite_search_works');
+    expect(text).toContain('datacite_search_repositories');
+    expect(text).toMatch(/uncertified/i);
+  });
+
+  it('documents optional-metadata caveats for Country, Language, and fields_of_science on both surfaces', async () => {
+    const idResult = await run('identifier_formats');
+    const byValue = new Map(output(idResult).entries.map((entry) => [entry.value, entry]));
+    const country = byValue.get('Country')?.description ?? '';
+    const language = byValue.get('Language')?.description ?? '';
+    expect(country).toMatch(/identifier|ROR/i);
+    expect(country).toMatch(/affiliation.*name/i);
+    expect(language).toMatch(/half|deposit/i);
+    expect(language).toMatch(/omit/i);
+    const idText = markdownText(contentText(idResult));
+    expect(idText).toContain(country);
+    expect(idText).toContain(language);
+
+    const fosResult = await run('fields_of_science');
+    const { notes } = output(fosResult);
+    expect(
+      notes.some((note) => /10%/i.test(note) && note.includes('text') && note.includes('subject')),
+    ).toBe(true);
+    const fosText = markdownText(contentText(fosResult));
+    expect(fosText).toMatch(/10%/);
+    expect(fosText).toContain('subject');
   });
 
   it.each(['Resource Types', 'resource-types', 'RESOURCE_TYPES'])(

@@ -8,8 +8,12 @@ import { config } from '@cyanheads/mcp-ts-core/config';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer, type Pacer } from '@cyanheads/mcp-ts-core/utils';
 import { normalizeRor } from '@/services/datacite/normalize.js';
-import { TtlCache } from '@/services/http/ttl-cache.js';
-import { type CachedResponse, UpstreamClient, userAgent } from '@/services/http/upstream-client.js';
+import {
+  createResponseCache,
+  type ResponseCache,
+  UpstreamClient,
+  userAgent,
+} from '@/services/http/upstream-client.js';
 
 const AnswerSchema = z.object({
   number_of_results: z.number().int().nonnegative(),
@@ -35,7 +39,7 @@ export type FunderResolution =
 
 /** Injectable network and pacing boundaries for the ROR lookup. */
 export interface RorServiceOptions {
-  cache?: TtlCache<CachedResponse>;
+  cache?: ResponseCache;
   contactEmail?: string;
   fetch: typeof globalThis.fetch;
   pacer?: Pacer;
@@ -55,7 +59,7 @@ export class RorService {
       service: 'ROR',
       fetch: options.fetch,
       pacer: this.pacer,
-      cache: options.cache ?? new TtlCache<CachedResponse>(),
+      cache: options.cache ?? createResponseCache(),
       cooldown: { baseMs: 30_000, maxMs: 300_000 },
       userAgent: userAgent(options.version ?? config.mcpServerVersion, options.contactEmail),
     });
@@ -77,7 +81,7 @@ export class RorService {
       const resolved = await this.client.get(
         {
           url: `https://api.ror.org/v2/organizations?query=${encodeURIComponent(funderId.slice('10.13039/'.length))}`,
-          operation: 'resolveFunder',
+          operation: 'ROR funder lookup',
           attempts: 1,
           signal: controller.signal,
           acceptStatuses: [200],

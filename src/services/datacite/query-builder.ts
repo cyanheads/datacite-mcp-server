@@ -6,14 +6,33 @@
  * @module services/datacite/query-builder
  */
 
+import { blankQuotedPhrases } from '@/services/reference/query-syntax.js';
 import { type Bbox, bboxHalves } from './bbox.js';
 
 /**
  * Characters OpenSearch query-string syntax reserves (escaped with a backslash),
- * minus `/`: DataCite escapes `/` itself before parsing, so a pre-escaped `\/`
- * reaches the parser as `\\/`, a literal backslash followed by an unterminated regex.
+ * minus `/`: DataCite escapes `/` itself before parsing on `/dois`, so a
+ * pre-escaped `\/` reaches the parser as `\\/`, a literal backslash followed by
+ * an unterminated regex.
  */
 const RESERVED_RE = /[+\-=&|!(){}[\]^"~*?:\\]/g;
+
+/**
+ * Reserved characters on `/repositories`, which unlike `/dois` does not escape
+ * `/` before parsing: a bare `/` starts a regex and a literal slash requires `\/`.
+ */
+const REPO_RESERVED_RE = /[+\-=&|!(){}[\]^"~*?:\\/]/g;
+
+/**
+ * Characters in a `/repositories` `query` that can make a literal name fail or
+ * miss under OpenSearch syntax: reserved characters (including `/`, `<`, `>`)
+ * or apostrophes (`'`, `’`, `‘`, `ʼ`).
+ */
+const REPO_FALLBACK_TRIGGER_RE = /[+\-=&|!(){}[\]^"~*?:\\/<>'’‘ʼ]/;
+
+/** Unquoted exclusion operators: uppercase `NOT`, or a single `-`/`!` attached to a following term. */
+const EXCLUSION_NOT_RE = /\bNOT\b/;
+const EXCLUSION_PREFIX_RE = /(?:^|[\s(])[-!](?=[^\s)\-!])/;
 
 /**
  * One line break, CRLF counted once: any character a reader may split a line on.
@@ -31,19 +50,60 @@ export const normalizeLineBreaks = (value: string): string => value.replace(LINE
 export const singleLine = (value: string): string =>
   normalizeLineBreaks(value).replace(/\n+/g, ' ').trim();
 
+/** Escapes literal text for OpenSearch query syntax using `reserved`, stripping `<`/`>` and lowercasing boolean operators. */
+function escapeLiteral(text: string, reserved: RegExp): string {
+  return singleLine(text)
+    .replace(/[<>]/g, ' ')
+    .replace(/\b(AND|OR|NOT)\b/g, (word) => word.toLowerCase())
+    .replace(reserved, (char) => `\\${char}`)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Plain words and phrases as a query clause that can never be a syntax error:
  * every reserved character but `/` escaped (DataCite escapes that one), `<` and
  * `>` (which cannot be escaped) removed, and standalone `AND` / `OR` / `NOT`
  * lowercased so they read as words.
  */
-export function escapeQueryText(text: string): string {
-  return singleLine(text)
-    .replace(/[<>]/g, ' ')
-    .replace(/\b(AND|OR|NOT)\b/g, (word) => word.toLowerCase())
-    .replace(RESERVED_RE, (char) => `\\${char}`)
-    .replace(/\s+/g, ' ')
-    .trim();
+export const escapeQueryText = (text: string): string => escapeLiteral(text, RESERVED_RE);
+
+/**
+ * Plain words and names as a `/repositories` literal query clause: unlike
+ * `/dois`, `/repositories` does not escape `/`, so `/` is escaped as `\/`
+ * alongside every other reserved character; `<` and `>` are removed, and
+ * standalone `AND` / `OR` / `NOT` are lowercased.
+ */
+export const escapeRepositoryQueryText = (text: string): string =>
+  escapeLiteral(text, REPO_RESERVED_RE);
+
+/**
+ * Whether a `/repositories` `query` carries an unquoted exclusion operator
+ * (uppercase `NOT`, or a single `-`/`!` before a term at the start, after
+ * whitespace, or after `(`). Quoted phrases are replaced by a non-word,
+ * non-whitespace placeholder (`@`) so `"NOT"`, `"-foo"`, and `"!foo"` stay
+ * eligible while `-"foo"`, `!"foo"`, `"foo"NOT bar`, and `foo NOT"bar"` remain
+ * exclusions.
+ */
+export function hasExclusionOperator(query: string): boolean {
+  const unquoted = blankQuotedPhrases(query, '@');
+  return EXCLUSION_NOT_RE.test(unquoted) || EXCLUSION_PREFIX_RE.test(unquoted);
+}
+
+/**
+ * Literal fallback query clauses for `/repositories`, most-inclusive first
+ * (apostrophe-expanded when apostrophes are present and fit `maxBytes`, then
+ * the single escaped literal). Returns `[]` when `query` has no trigger
+ * character, contains an unquoted exclusion operator, or escapes to empty
+ * (e.g. `<>`).
+ */
+export function repositoryLiteralFallbackClauses(query: string, maxBytes: number): string[] {
+  if (!REPO_FALLBACK_TRIGGER_RE.test(query) || hasExclusionOperator(query)) return [];
+  const escaped = escapeRepositoryQueryText(query);
+  if (!escaped) return [];
+  const single = `(${escaped})`;
+  const expanded = punctuationClause(escaped, 'apostrophe', (form) => `(${form})`, maxBytes);
+  return typeof expanded === 'string' ? [expanded, single] : [single];
 }
 
 /** A double-quoted phrase with `"` and `\` escaped. */
@@ -244,6 +304,10 @@ export function providerIdsClause(providerIds: readonly string[]): string {
     ? `provider_id:${phrase(only)}`
     : anyPhrase('provider_id', providerIds);
 }
+
+/** A parent provider organization name matched as a quoted phrase (`provider.name:"…"`). */
+export const providerNameClause = (name: string): string =>
+  `provider.name:${phrase(singleLine(name))}`;
 
 /** `publicationYear:[from TO to]`, `*` for an open bound. */
 export const yearRangeClause = (from?: number, to?: number): string =>

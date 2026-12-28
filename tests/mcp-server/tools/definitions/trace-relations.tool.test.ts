@@ -3939,7 +3939,7 @@ describe('declared errors and input', () => {
     const error = expectToolError(result, 'rate_limited', JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ retryAfter: 30, retryable: true });
     expect(error.message).toContain('retry in 30 seconds');
-    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30)');
+    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30 s)');
     expect(http.calls).toHaveLength(1);
   });
 
@@ -4354,5 +4354,911 @@ describe("DataCite's request URL limit", () => {
       expect(contentText(result)).toContain(`> ${notice}`);
       expect(http.calls).toHaveLength(3);
     });
+  });
+});
+
+describe('follow-up read preservation', () => {
+  interface PangaeaFixture {
+    hop1Hydrate: RawDoiList;
+    hop2FrontierOwn: RawDoiList;
+    hop2ReversePage1: RawDoiList;
+    root: RawDoiList;
+    rootEvents: RawEventList;
+    rootReverse: RawDoiList;
+  }
+
+  const PANGAEA_ROOT = '10.1594/pangaea.867991';
+  const PANGAEA_COLLECTION = '10.1594/pangaea.959213';
+  const PANGAEA_V2 = '10.1594/pangaea.849721';
+  const PANGAEA_FRONTIER = [PANGAEA_COLLECTION, PANGAEA_V2];
+  const frontierIdsRead = dataCite(
+    '/dois',
+    (url) =>
+      url.searchParams.has('ids') &&
+      url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+  );
+  const pangaeaFixture = () => fixtureJson<PangaeaFixture>('datacite/graph/pangaea-867991.json');
+
+  const pangaeaHop1Routes = (fix = pangaeaFixture()) => [
+    { match: rootRead(PANGAEA_ROOT), respond: () => json(fix.root) },
+    { match: reverseRead([PANGAEA_ROOT]), respond: () => json(fix.rootReverse) },
+    { match: eventsRead, respond: () => json(fix.rootEvents) },
+    {
+      match: dataCite(
+        '/dois',
+        (url) =>
+          url.searchParams.get('ids') === PANGAEA_COLLECTION &&
+          url.searchParams.get('fields[dois]') === NODE_FIELDS,
+      ),
+      respond: () => json(fix.hop1Hydrate),
+    },
+  ];
+
+  it('characterizes hard failure invariants: root getRecord 503 (3 attempts), root reverse page 1 503 (3 attempts), and second-hop 400 fail the call', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const rootOutage = initServices([
+      { match: rootRead(ROOT), respond: () => json({ errors: [] }, { status: 503 }) },
+    ]);
+    const rootPending = run({ doi: ROOT });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const rootResult = await rootPending;
+    expect(toolError(rootResult).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(rootOutage.http.calls).toHaveLength(3);
+    teardownServices();
+
+    const p1Outage = initServices([
+      { match: rootRead(ROOT), respond: fixtureResponse('datacite/graph/root-dryad-8515.json') },
+      { match: reverseRead([ROOT]), respond: () => json({ errors: [] }, { status: 503 }) },
+      { match: eventsRead, respond: json(eventList()) },
+    ]);
+    const p1Pending = run({ doi: ROOT });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const p1Result = await p1Pending;
+    expect(toolError(p1Result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(
+      requestUrls(p1Outage.http).filter(
+        (url) => url.searchParams.get('query') === reverseQuery([ROOT]),
+      ),
+    ).toHaveLength(3);
+    teardownServices();
+
+    const fix = pangaeaFixture();
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      {
+        match: frontierIdsRead,
+        respond: () => json({ errors: [{ status: '400' }] }, { status: 400 }),
+      },
+      { match: reverseRead(PANGAEA_FRONTIER), respond: () => json(fix.hop2ReversePage1) },
+    ]);
+    const bad400 = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expect(toolError(bad400).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+
+  it('characterizes recorded 10.1594/pangaea.867991 depth 1: returns 4 nodes and 3 edges with secondHopUnread omitted', async () => {
+    const fix = pangaeaFixture();
+    const { http } = initServices(pangaeaHop1Routes(fix));
+    const result = await run({ doi: PANGAEA_ROOT, depth: 1 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes.map((n) => n.id)).toEqual([
+      PANGAEA_ROOT,
+      PANGAEA_COLLECTION,
+      'ftp://ftp.bsrn.awi.de/tik/tik0812.dat.gz',
+      PANGAEA_V2,
+    ]);
+    expect(out.edges).toHaveLength(3);
+    expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 1, fetched: 1 });
+    expect(out.coverage.reverseMetadata).not.toHaveProperty('secondHopUnread');
+    expect(contentText(result)).not.toContain('second hop unread');
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it('documents narrowed reverseMetadata.status, failed page-2 fetched counts, optional secondHopUnread, and notice coverage', () => {
+    const revShape = traceRelationsTool.output.shape.coverage.shape.reverseMetadata.shape;
+    expect(revShape.status.description).toContain('first page');
+    expect(revShape.status.description).not.toContain('fails the whole call');
+    expect(revShape.fetched.description).toContain('100-record page');
+    expect(revShape.secondHop.unwrap().shape.fetched.description).toContain('100-record page');
+    expect('secondHopUnread' in revShape).toBe(true);
+    expect(traceRelationsTool.enrichment?.notice?.description).toContain('second-hop');
+    expect(traceRelationsTool.enrichment?.notice?.description).toContain('100-record page');
+  });
+
+  it('preserves root reverse page 1 when page 2 fails (503, single attempt), emits retry notice with query without calling records large, and keeps citationNotice', async () => {
+    const hub = '10.5555/root-p2-fail';
+    const spokes = spokesOf(hub, 25);
+    const { http } = initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub, { citationCount: 5 })])) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([hub]) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: paged(spokes, 25),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([hub]) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: eventsRead, respond: json(eventList()) },
+    ]);
+    const result = await run({ doi: hub });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 25, fetched: 10 });
+    expect(out.coverage.reverseMetadata).not.toHaveProperty('secondHopUnread');
+    expect(out.nodes).toHaveLength(11);
+    expect(out.edges).toHaveLength(10);
+    const query = reverseQuery([hub]);
+    const expectedNotice = `DataCite did not answer the 100-record reverse-relation page for this DOI, so this call kept the first 10 of the 25 DataCite records that point at it; retry to read up to 100, or pass query ${query} to datacite_search_works to list them all. DataCite records 5 citations for this DOI; 0 are shown. Not every DataCite record that points at this DOI was read.`;
+    expect(out.notice).toBe(expectedNotice);
+    expect(out.notice).not.toContain('large');
+    expect(out.notice).not.toContain('(at most 100 per call)');
+    const text = contentText(result);
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(text).toContain('- **Reverse metadata:** ok · fetched 10 of 25 records\n');
+    expect(text).not.toContain('second hop unread');
+    // Page 2 gets exactly one attempt (no 3x retry loop).
+    expect(
+      requestUrls(http).filter(
+        (url) =>
+          url.searchParams.get('query') === query && url.searchParams.get('page[size]') === '100',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('omits the datacite_search_works query in the failed root page-2 notice when the query exceeds 2,000 chars', async () => {
+    const long = `10.5555/${'p'.repeat(200)}`;
+    expect(reverseQuery([long]).length).toBeGreaterThan(2000);
+    const spokes = spokesOf(long, 25);
+    initServices([
+      { match: rootRead(long), respond: json(doiList([record(long)])) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([long]) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: paged(spokes, 25),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([long]) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: eventsRead, respond: json(eventList()) },
+    ]);
+    const result = await run({ doi: long });
+    expect(result.isError).toBeFalsy();
+    const expectedNotice =
+      'DataCite did not answer the 100-record reverse-relation page for this DOI, so this call kept the first 10 of the 25 DataCite records that point at it; retry to read up to 100.';
+    expect(output(result).notice).toBe(expectedNotice);
+    expect(contentText(result)).toContain(`> ${expectedNotice}`);
+    expect(contentText(result)).not.toContain('pass query');
+  });
+
+  it('preserves root reverse page 1 under relation_types when page 2 times out, keeping flat-index upper-bound and non-paired caveats', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const hub = '10.5555/root-p2-typed';
+    const spokes = spokesOf(hub, 25);
+    const query = reverseQuery([hub], ['IsPartOf']);
+    const { http } = initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === query && url.searchParams.get('page[size]') === '10',
+        ),
+        respond: paged(spokes, 25),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === query && url.searchParams.get('page[size]') === '100',
+        ),
+        respond: hang,
+      },
+    ]);
+    const pending = run({ doi: hub, relation_types: ['HasPart'], include_event_data: false });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const result = await pending;
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.coverage.reverseMetadata).toEqual({ status: 'ok', total: 25, fetched: 10 });
+    const expectedNotice = `DataCite did not answer the 100-record reverse-relation page for this DOI, so this call kept the first 10 of 25 matching records (an upper bound under relation_types — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries); retry to read up to 100, or pass query ${query} to datacite_search_works to list all matching records (which can include non-paired matches).`;
+    expect(out.notice).toBe(expectedNotice);
+    expect(out.notice).not.toContain('large');
+    expect(out.notice).not.toContain('(at most 100 per call)');
+    expect(contentText(result)).toContain(`> ${expectedNotice}`);
+    expect(
+      requestUrls(http).filter(
+        (url) =>
+          url.searchParams.get('query') === query && url.searchParams.get('page[size]') === '100',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('still fails the call on rate_limited (429), HTTP 400, or caller cancellation during root reverse page 2', async () => {
+    const hub = '10.5555/root-p2-fatal';
+    const spokes = spokesOf(hub, 25);
+    const baseRoutes = (page2Respond: (request: Request) => Response | Promise<Response>) => [
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([hub]) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: paged(spokes, 25),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([hub]) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: page2Respond,
+      },
+      { match: eventsRead, respond: json(eventList()) },
+    ];
+
+    initServices(baseRoutes(() => rateLimitResponse()));
+    const limited = await run({ doi: hub });
+    expectToolError(limited, 'rate_limited', JsonRpcErrorCode.RateLimited);
+    teardownServices();
+
+    initServices(baseRoutes(() => json({ errors: [{ status: '400' }] }, { status: 400 })));
+    const bad400 = await run({ doi: hub });
+    expect(toolError(bad400).code).toBe(JsonRpcErrorCode.InvalidParams);
+    teardownServices();
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const abort = new AbortController();
+    initServices(
+      baseRoutes((request) => {
+        setTimeout(() => abort.abort(new DOMException('Caller cancelled', 'AbortError')), 10);
+        return hang(request);
+      }),
+    );
+    const ctx = createMockContext({ signal: abort.signal });
+    const pending = traceRelations(
+      getDataCiteService(),
+      { root: hub, depth: 1, includeEventData: false, maxNodes: 50 },
+      ctx,
+    );
+    const assertion = expect(pending).rejects.toThrow('Caller cancelled');
+    await vi.advanceTimersByTimeAsync(10);
+    await assertion;
+  });
+
+  it('preserves the finished first hop on 10.1594/pangaea.867991 when both second-hop reads fail (timeout and 503, 1 attempt each)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const fix = pangaeaFixture();
+    const { http } = initServices([
+      ...pangaeaHop1Routes(fix),
+      { match: frontierIdsRead, respond: hang },
+      {
+        match: reverseRead(PANGAEA_FRONTIER),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+    ]);
+    const pending = run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const result = await pending;
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes.map((n) => n.id)).toEqual([
+      PANGAEA_ROOT,
+      PANGAEA_COLLECTION,
+      'ftp://ftp.bsrn.awi.de/tik/tik0812.dat.gz',
+      PANGAEA_V2,
+    ]);
+    expect(out.edges).toHaveLength(3);
+    expect(out.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 1,
+      fetched: 1,
+      secondHopUnread: true,
+    });
+    expect(out.coverage.reverseMetadata).not.toHaveProperty('secondHop');
+    const expectedNotice = `DataCite did not answer the second-hop reads for ${PANGAEA_COLLECTION}, ${PANGAEA_V2}, so their second-hop own and reverse relations were not read and the first hop was kept; retry or trace a neighbour directly to follow its relations.`;
+    expect(out.notice).toBe(expectedNotice);
+    const text = contentText(result);
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(text).toContain(
+      '- **Reverse metadata:** ok · fetched 1 of 1 records · second hop unread\n',
+    );
+    // One attempt each on the two failed second-hop reads.
+    expect(
+      requestUrls(http).filter(
+        (url) =>
+          url.searchParams.has('ids') &&
+          url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+      ),
+    ).toHaveLength(1);
+    expect(
+      requestUrls(http).filter(
+        (url) => url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('preserves frontier own metadata when second-hop reverse page 1 fails and keeps the neighbour-trace step in shown < available cap notices', async () => {
+    const hub = '10.5555/hop2-rev-p1-fail';
+    const child = '10.5555/hop2-child';
+    const grandChildren = Array.from({ length: 4 }, (_, i) => `10.5555/grandchild-${i + 1}`);
+    const childWithRels = record(child, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+        ...grandChildren.map((doi) => ({
+          relationType: 'HasPart',
+          relatedIdentifier: doi,
+          relatedIdentifierType: 'DOI',
+        })),
+      ],
+    });
+    const { http } = initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      { match: reverseRead([hub]), respond: json(doiList([childWithRels])) },
+      { match: eventsRead, respond: json(eventList()) },
+      { match: frontierIdsRead, respond: byIds([childWithRels]) },
+      {
+        match: reverseRead([child]),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: idsRead, respond: byIds(grandChildren.map((doi) => record(doi))) },
+    ]);
+    // Root + child = 2, max_nodes = 4 leaves room for 2 of the 4 grandchildren.
+    const result = await run({ doi: hub, depth: 2, max_nodes: 4 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes.map(({ id, depth }) => [id, depth])).toEqual([
+      [hub, 0],
+      [child, 1],
+      ['10.5555/grandchild-1', 2],
+      ['10.5555/grandchild-2', 2],
+    ]);
+    expect(out.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 1,
+      fetched: 1,
+      secondHopUnread: true,
+    });
+    expect(out.coverage.reverseMetadata).not.toHaveProperty('secondHop');
+    expect(out).toMatchObject({ truncated: true, shown: 4, cap: 4 });
+    const expectedNotice = `DataCite did not answer the second-hop reverse-relation lookup for ${child}, so DataCite records pointing at it were not read and the records already read were kept; retry or trace it directly to follow its relations. 3 of 5 related identifiers fit max_nodes=4; raise max_nodes (≤ 100), narrow relation_types, or trace a depth-1 neighbour directly to follow its relations.`;
+    expect(out.notice).toBe(expectedNotice);
+    const text = contentText(result);
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(text).toContain(
+      '- **Reverse metadata:** ok · fetched 1 of 1 records · second hop unread\n',
+    );
+    expect(
+      requestUrls(http).filter((url) => url.searchParams.get('query') === reverseQuery([child])),
+    ).toHaveLength(1);
+  });
+
+  it('preserves first hop and second-hop reverse records when frontier own-metadata fails completely (503, 1 attempt)', async () => {
+    const fix = pangaeaFixture();
+    const rev10: RawDoiList = {
+      ...fix.hop2ReversePage1,
+      meta: { total: 10 },
+    };
+    const { http } = initServices([
+      ...pangaeaHop1Routes(fix),
+      {
+        match: frontierIdsRead,
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: reverseRead(PANGAEA_FRONTIER), respond: () => json(rev10) },
+    ]);
+    const result = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes).toHaveLength(14);
+    expect(out.nodes.filter((n) => n.depth === 2)).toHaveLength(10);
+    expect(out.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 1,
+      fetched: 1,
+      secondHop: { total: 10, fetched: 10 },
+      secondHopUnread: true,
+    });
+    const expectedNotice = `DataCite did not answer the second-hop own-metadata lookup for ${PANGAEA_COLLECTION}, ${PANGAEA_V2}, so their own outgoing relations were not read and the records already read were kept; retry or trace a neighbour directly to follow its relations.`;
+    expect(out.notice).toBe(expectedNotice);
+    const text = contentText(result);
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(text).toContain(
+      '- **Reverse metadata:** ok · fetched 1 of 1 records · second hop fetched 10 of 10 records · second hop unread\n',
+    );
+    expect(
+      requestUrls(http).filter(
+        (url) =>
+          url.searchParams.has('ids') &&
+          url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('preserves answered plain frontier batch when comma-DOI frontier batch fails on the second hop, naming only the unanswered neighbour', async () => {
+    const hub = '10.5555/mixed-frontier';
+    const plainDoi = '10.5555/plain-neighbour';
+    const commaDoi = '10.5555/comma,neighbour';
+    const plainRec = record(plainDoi, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+        {
+          relationType: 'Cites',
+          relatedIdentifier: '10.5555/from-plain',
+          relatedIdentifierType: 'DOI',
+        },
+      ],
+    });
+    const commaRec = record(commaDoi, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    const revTarget = record('10.5555/from-rev2', {
+      relatedIdentifiers: [
+        {
+          relationType: 'IsDerivedFrom',
+          relatedIdentifier: commaDoi,
+          relatedIdentifierType: 'DOI',
+        },
+      ],
+    });
+    const { http } = initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      { match: reverseRead([hub]), respond: json(doiList([plainRec, commaRec])) },
+      { match: eventsRead, respond: json(eventList()) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('ids') === plainDoi &&
+            url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+        ),
+        respond: byIds([plainRec]),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === `doi:("${commaDoi}")` &&
+            url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: reverseRead([plainDoi, commaDoi]), respond: json(doiList([revTarget])) },
+      { match: idsRead, respond: byIds([record('10.5555/from-plain')]) },
+    ]);
+    const result = await run({ doi: hub, depth: 2 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes.map((n) => n.id)).toEqual([
+      hub,
+      plainDoi,
+      commaDoi,
+      '10.5555/from-plain',
+      '10.5555/from-rev2',
+    ]);
+    expect(out.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 2,
+      fetched: 2,
+      secondHop: { total: 1, fetched: 1 },
+      secondHopUnread: true,
+    });
+    const expectedNotice = `DataCite did not answer the second-hop own-metadata lookup for ${commaDoi}, so its own outgoing relations were not read and the records already read were kept; retry or trace it directly to follow its relations.`;
+    expect(out.notice).toBe(expectedNotice);
+    expect(out.notice).not.toContain(plainDoi);
+    expect(contentText(result)).toContain(`> ${expectedNotice}`);
+    // Comma batch retried only once.
+    expect(
+      requestUrls(http).filter((url) => url.searchParams.get('query') === `doi:("${commaDoi}")`),
+    ).toHaveLength(1);
+  });
+
+  it('preserves second-hop reverse page 1 on 10.1594/pangaea.867991 when page 2 fails (1 attempt), and keeps flat-index wording under relation_types', async () => {
+    const fix = pangaeaFixture();
+    const { http } = initServices([
+      ...pangaeaHop1Routes(fix),
+      { match: frontierIdsRead, respond: () => json(fix.hop2FrontierOwn) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: () => json(fix.hop2ReversePage1),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+    ]);
+    const result = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.nodes).toHaveLength(14);
+    expect(out.nodes.filter((n) => n.depth === 2)).toHaveLength(10);
+    expect(out.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 1,
+      fetched: 1,
+      secondHop: { total: 94, fetched: 10 },
+      secondHopUnread: true,
+    });
+    const expectedNotice = `DataCite did not answer the 100-record second-hop reverse-relation page for ${PANGAEA_COLLECTION}, ${PANGAEA_V2}, so the second hop kept the first 10 of the 94 DataCite records that point at them; retry or trace a neighbour directly to read the rest.`;
+    expect(out.notice).toBe(expectedNotice);
+    expect(out.notice).not.toContain('large');
+    expect(out.notice).not.toContain('(at most 100 per call)');
+    const text = contentText(result);
+    expect(text).toContain(`> ${expectedNotice}`);
+    expect(text).toContain(
+      '- **Reverse metadata:** ok · fetched 1 of 1 records · second hop fetched 10 of 94 records · second hop unread\n',
+    );
+    expect(
+      requestUrls(http).filter(
+        (url) =>
+          url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+          url.searchParams.get('page[size]') === '100',
+      ),
+    ).toHaveLength(1);
+    teardownServices();
+
+    // Under relation_types, the failed second-hop page-2 notice preserves the flat-index upper-bound caveat.
+    const collection = '10.5555/typed-hop2-p2';
+    const memberId = '10.5555/typed-member';
+    const member = record(memberId, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: collection, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    const parts = spokesOf(memberId, 25);
+    initServices([
+      { match: rootRead(collection), respond: json(doiList([record(collection)])) },
+      { match: reverseRead([collection], ['IsPartOf']), respond: paged([member]) },
+      { match: frontierIdsRead, respond: byIds([member]) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([memberId], ['IsPartOf']) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: paged(parts, 25),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery([memberId], ['IsPartOf']) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+    ]);
+    const typedResult = await run({
+      doi: collection,
+      depth: 2,
+      relation_types: ['HasPart'],
+      include_event_data: false,
+    });
+    expect(typedResult.isError).toBeFalsy();
+    const typedOut = output(typedResult);
+    expect(typedOut.coverage.reverseMetadata.secondHop).toEqual({ total: 25, fetched: 10 });
+    expect(typedOut.coverage.reverseMetadata.secondHopUnread).toBe(true);
+    const typedNotice = `DataCite did not answer the 100-record second-hop reverse-relation page for ${memberId}, so the second hop kept the first 10 of 25 matching records (an upper bound under relation_types — DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries); retry or trace it directly to read the rest.`;
+    expect(typedOut.notice).toBe(typedNotice);
+    expect(contentText(typedResult)).toContain(`> ${typedNotice}`);
+  });
+
+  it('cancels the sibling second-hop leg immediately when a fatal error (429 or 400) hits either parallel leg', async () => {
+    const fix = pangaeaFixture();
+
+    // Case 1: reverse2 p1 hits 429 while frontier hydrate is hanging -> hydrate signal aborts, tool returns rate_limited.
+    let hydrateSignal: AbortSignal | undefined;
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      {
+        match: frontierIdsRead,
+        respond: (request) => {
+          hydrateSignal = request.signal;
+          return hang(request);
+        },
+      },
+      { match: reverseRead(PANGAEA_FRONTIER), respond: () => rateLimitResponse() },
+    ]);
+    const rev429 = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expectToolError(rev429, 'rate_limited', JsonRpcErrorCode.RateLimited);
+    expect(hydrateSignal?.aborted).toBe(true);
+    teardownServices();
+
+    // Case 2: frontier hydrate hits 400 while reverse2 p1 is hanging -> reverse2 signal aborts, tool returns InvalidParams.
+    let revSignal: AbortSignal | undefined;
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      {
+        match: frontierIdsRead,
+        respond: () => json({ errors: [{ status: '400' }] }, { status: 400 }),
+      },
+      {
+        match: reverseRead(PANGAEA_FRONTIER),
+        respond: (request) => {
+          revSignal = request.signal;
+          return hang(request);
+        },
+      },
+    ]);
+    const own400 = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expect(toolError(own400).code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(revSignal?.aborted).toBe(true);
+    teardownServices();
+
+    // Case 3: reverse2 p2 hits 429 while frontier hydrate is hanging -> hydrate signal aborts, tool returns rate_limited.
+    let hydrateSignalP2: AbortSignal | undefined;
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      {
+        match: frontierIdsRead,
+        respond: (request) => {
+          hydrateSignalP2 = request.signal;
+          return hang(request);
+        },
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: () => json(fix.hop2ReversePage1),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => rateLimitResponse(),
+      },
+    ]);
+    const revP2429 = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expectToolError(revP2429, 'rate_limited', JsonRpcErrorCode.RateLimited);
+    expect(hydrateSignalP2?.aborted).toBe(true);
+  });
+
+  it('never converts caller cancellation during second-hop reads into degraded success', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const fix = pangaeaFixture();
+    const abort = new AbortController();
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      { match: frontierIdsRead, respond: hang },
+      {
+        match: reverseRead(PANGAEA_FRONTIER),
+        respond: (request) => {
+          setTimeout(() => abort.abort(new DOMException('Caller cancelled', 'AbortError')), 500);
+          return hang(request);
+        },
+      },
+    ]);
+    const ctx = createMockContext({ signal: abort.signal });
+    const pending = traceRelations(
+      getDataCiteService(),
+      { root: PANGAEA_ROOT, depth: 2, includeEventData: true, maxNodes: 60 },
+      ctx,
+    );
+    const assertion = expect(pending).rejects.toThrow('Caller cancelled');
+    await vi.advanceTimersByTimeAsync(500);
+    await assertion;
+  });
+
+  it('skips final hydration without launching aborted fetches when a slow second hop finishes past the 40 s hydration deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const hub = '10.5555/slow-hop2';
+    const child = '10.5555/slow-child';
+    const lateLeaf = '10.5555/late-depth2-leaf';
+    const childRec = record(child, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+        { relationType: 'Cites', relatedIdentifier: lateLeaf, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    const { http } = initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      { match: reverseRead([hub]), respond: json(doiList([childRec])) },
+      { match: eventsRead, respond: json(eventList()) },
+      {
+        match: frontierIdsRead,
+        respond: () => {
+          // Simulate prior work + slow second hop ending past HYDRATION_DEADLINE_MS (40 s) yet inside 45 s.
+          vi.setSystemTime(Date.now() + 41_000);
+          return byIds([childRec])(new Request(`https://api.datacite.org/dois?ids=${child}`));
+        },
+      },
+      { match: reverseRead([child]), respond: json(emptyDoiList()) },
+      { match: idsRead, respond: byIds([record(lateLeaf)]) },
+    ]);
+    const result = await run({ doi: hub, depth: 2 });
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    const leafNode = out.nodes.find((n) => n.id === lateLeaf);
+    expect(leafNode).toEqual({ id: lateLeaf, idType: 'DOI', depth: 2, hydrated: false });
+    expect(out.notice).toContain(
+      "DataCite did not return the record of 1 DOI node within this call's time budget",
+    );
+    // Final hydration made ZERO requests for lateLeaf.
+    expect(requestUrls(http).some((url) => url.searchParams.get('ids')?.includes(lateLeaf))).toBe(
+      false,
+    );
+  });
+
+  it('discloses both unanswered sets when partial own-metadata and reverse page 1 fail, or when own-metadata and reverse page 2 fail', async () => {
+    // Subcase 1: plain frontier own-metadata succeeds, comma own-metadata fails, and reverse page 1 fails.
+    const hub = '10.5555/combo-partial';
+    const plainDoi = '10.5555/combo-plain';
+    const commaDoi = '10.5555/combo,comma';
+    const plainRec = record(plainDoi, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+        {
+          relationType: 'Cites',
+          relatedIdentifier: '10.5555/combo-d2',
+          relatedIdentifierType: 'DOI',
+        },
+      ],
+    });
+    const commaRec = record(commaDoi, {
+      relatedIdentifiers: [
+        { relationType: 'IsPartOf', relatedIdentifier: hub, relatedIdentifierType: 'DOI' },
+      ],
+    });
+    initServices([
+      { match: rootRead(hub), respond: json(doiList([record(hub)])) },
+      { match: reverseRead([hub]), respond: json(doiList([plainRec, commaRec])) },
+      { match: eventsRead, respond: json(eventList()) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('ids') === plainDoi &&
+            url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+        ),
+        respond: byIds([plainRec]),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === `doi:("${commaDoi}")` &&
+            url.searchParams.get('fields[dois]') === NODE_WITH_RELATIONS_FIELDS,
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      {
+        match: reverseRead([plainDoi, commaDoi]),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      { match: idsRead, respond: byIds([record('10.5555/combo-d2')]) },
+    ]);
+    const partialRes = await run({ doi: hub, depth: 2 });
+    expect(partialRes.isError).toBeFalsy();
+    const partialOut = output(partialRes);
+    expect(partialOut.nodes.map((n) => n.id)).toEqual([
+      hub,
+      plainDoi,
+      commaDoi,
+      '10.5555/combo-d2',
+    ]);
+    expect(partialOut.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 2,
+      fetched: 2,
+      secondHopUnread: true,
+    });
+    expect(partialOut.notice).toBe(
+      `DataCite did not answer the second-hop own-metadata lookup for ${commaDoi} or the second-hop reverse-relation lookup for ${plainDoi}, ${commaDoi}, so those second-hop relations were not read and the records already read were kept; retry or trace a neighbour directly to follow its relations.`,
+    );
+    teardownServices();
+
+    // Subcase 2: frontier own-metadata fails AND second-hop reverse page 2 fails (keeping page 1).
+    const fix = pangaeaFixture();
+    initServices([
+      ...pangaeaHop1Routes(fix),
+      { match: frontierIdsRead, respond: () => json({ errors: [] }, { status: 503 }) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '10',
+        ),
+        respond: () => json(fix.hop2ReversePage1),
+      },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('query') === reverseQuery(PANGAEA_FRONTIER) &&
+            url.searchParams.get('page[size]') === '100',
+        ),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+    ]);
+    const bothPartial = await run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    expect(bothPartial.isError).toBeFalsy();
+    const bothOut = output(bothPartial);
+    expect(bothOut.nodes).toHaveLength(14);
+    expect(bothOut.coverage.reverseMetadata).toEqual({
+      status: 'ok',
+      total: 1,
+      fetched: 1,
+      secondHop: { total: 94, fetched: 10 },
+      secondHopUnread: true,
+    });
+    expect(bothOut.notice).toBe(
+      `DataCite did not answer the 100-record second-hop reverse-relation page for ${PANGAEA_COLLECTION}, ${PANGAEA_V2}, so the second hop kept the first 10 of the 94 DataCite records that point at them; retry or trace a neighbour directly to read the rest. DataCite did not answer the second-hop own-metadata lookup for ${PANGAEA_COLLECTION}, ${PANGAEA_V2}, so their own outgoing relations were not read and the records already read were kept; retry or trace a neighbour directly to follow its relations.`,
+    );
+  });
+
+  it('omits the reverse-metadata-complete claim from the Event Data unavailable notice when a reverse follow-up read also failed', async () => {
+    const fix = pangaeaFixture();
+    initServices([
+      { match: rootRead(PANGAEA_ROOT), respond: () => json(fix.root) },
+      { match: reverseRead([PANGAEA_ROOT]), respond: () => json(fix.rootReverse) },
+      { match: eventsRead, respond: () => json({ errors: [] }, { status: 503 }) },
+      {
+        match: dataCite(
+          '/dois',
+          (url) =>
+            url.searchParams.get('ids') === PANGAEA_COLLECTION &&
+            url.searchParams.get('fields[dois]') === NODE_FIELDS,
+        ),
+        respond: () => json(fix.hop1Hydrate),
+      },
+      { match: frontierIdsRead, respond: () => json({ errors: [] }, { status: 503 }) },
+      {
+        match: reverseRead(PANGAEA_FRONTIER),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+    ]);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const pending = run({ doi: PANGAEA_ROOT, depth: 2, max_nodes: 60 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const result = await pending;
+    expect(result.isError).toBeFalsy();
+    const out = output(result);
+    expect(out.coverage.eventData.status).toBe('unavailable');
+    expect(out.coverage.reverseMetadata.secondHopUnread).toBe(true);
+    expect(out.notice).toContain('Event Data did not answer');
+    expect(out.notice).not.toContain('own and reverse metadata edges are complete up to the cap');
   });
 });

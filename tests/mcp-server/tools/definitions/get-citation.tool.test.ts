@@ -1082,7 +1082,7 @@ describe('document slices', () => {
     const { http } = initServices([
       { match: negotiation(DOI, { style, locale: 'de-DE' }), respond: html(htmlBody) },
     ]);
-    getDataCiteService().styleVerdicts.set(style, 'apa_variant_unconfirmed', 86_400_000);
+    getDataCiteService().styleVerdicts.set(style, 'apa_variant_unconfirmed');
     const pages = await walk({ doi: DOI, style: 'APA-Single-Spaced', locale: 'de', limit: 5 });
     expect(pages.map((page) => page.citationHtml)).toEqual([
       'Ab ',
@@ -1207,7 +1207,7 @@ describe('document slices', () => {
     const style = 'apa-single-spaced';
     const htmlBody = `${'Author, A., '.repeat(10_000)}(2020). <i>Big</i>.`;
     initServices([{ match: negotiation(DOI, { style }), respond: html(htmlBody) }]);
-    getDataCiteService().styleVerdicts.set(style, 'apa_variant_unconfirmed', 86_400_000);
+    getDataCiteService().styleVerdicts.set(style, 'apa_variant_unconfirmed');
     const result = await run({ doi: DOI, style });
     const out = output(result);
     expect(out.citationHtml).toBe(htmlBody.slice(0, CAP));
@@ -1498,7 +1498,7 @@ describe('declared errors and input', () => {
     const error = expectToolError(result, 'rate_limited', JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ retryAfter: 30, retryable: true });
     expect(error.message).toContain('retry in 30 seconds');
-    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30)');
+    expect(contentText(result)).toContain('(reason rate_limited · retryable · retry after 30 s)');
     expect(http.calls).toHaveLength(1);
   });
 

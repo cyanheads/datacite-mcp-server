@@ -6,7 +6,11 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createFetchMock,
+  createMockContext,
+  type MockContextLogger,
+} from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,12 +20,17 @@ import {
   type WorkSearchRequest,
 } from '@/services/datacite/datacite-service.js';
 import { RegistrationAgencyService } from '@/services/doi-ra/doi-ra-service.js';
-import { TtlCache } from '@/services/http/ttl-cache.js';
-import type { CachedResponse } from '@/services/http/upstream-client.js';
+import {
+  CALL_DEADLINE_MS,
+  createResponseCache,
+  type ResponseCache,
+} from '@/services/http/upstream-client.js';
+import { RorService } from '@/services/ror/ror-service.js';
 import { emptyDoiList, fixtureResponse, rateLimitResponse } from '../../helpers/fixtures.js';
 import {
   DATACITE,
   dataCite,
+  delayed,
   doiRa,
   fastPacer,
   hang,
@@ -62,7 +71,7 @@ type BuildOptions = Partial<Omit<DataCiteServiceOptions, 'fetch'>>;
 function build(routes: Parameters<typeof createFetchMock>[0], options: BuildOptions = {}) {
   const http = createFetchMock(routes);
   const clock = manualClock();
-  const cache = options.cache ?? new TtlCache<CachedResponse>({ now: clock.now });
+  const cache = options.cache ?? createResponseCache({ now: clock.now });
   const svc = new DataCiteService({
     fetch: http.fetch,
     version: TEST_VERSION,
@@ -77,7 +86,7 @@ function build(routes: Parameters<typeof createFetchMock>[0], options: BuildOpti
 /** A registration-agency service sharing `cache`. */
 function buildRa(
   http: ReturnType<typeof createFetchMock>,
-  cache: TtlCache<CachedResponse>,
+  cache: ResponseCache,
   contactEmail?: string,
 ) {
   const ra = new RegistrationAgencyService({
@@ -266,7 +275,7 @@ describe('response cache', () => {
       { match: doiRa('10.1038/nature12373'), respond: fixtureResponse('doi-ra/crossref.json') },
     ]);
     const clock = manualClock();
-    const ra = buildRa(http, new TtlCache<CachedResponse>({ now: clock.now }));
+    const ra = buildRa(http, createResponseCache({ now: clock.now }));
     await ra.classifyMiss('10.1038/nature12373', createMockContext());
     clock.advance(24 * 60 * MINUTE - 1);
     await ra.classifyMiss('10.1038/nature12373', createMockContext());
@@ -458,11 +467,11 @@ describe('response handling', () => {
     const { http, svc } = build([{ match: dataCite('/dois'), respond: json('not json') }]);
     const error = errorOf(await settle(lookup(svc, 1)));
     expect(error.code).toBe(JsonRpcErrorCode.InternalError);
-    expect(error.message).toBe('DataCite returned unparseable JSON for getRecord.');
+    expect(error.message).toBe('DataCite record lookup returned unparseable JSON.');
     expect(http.calls).toHaveLength(1);
   });
 
-  it('fails with Timeout and makes no request once the 45 s call budget is spent', async () => {
+  it('fails with Timeout and retry metadata, making no request once the 45 s call budget is spent', async () => {
     fakeTimers();
     const { http, svc } = build([{ match: dataCite('/dois'), respond: json(emptyDoiList()) }]);
     const ctx = createMockContext();
@@ -473,6 +482,7 @@ describe('response handling', () => {
     const error = errorOf(await settle(lookup(svc, 2, ctx)));
     expect(error.code).toBe(JsonRpcErrorCode.Timeout);
     expect(error.message).toBe('The 45 s budget for DataCite requests ran out.');
+    expect(error.data).toEqual({ retryAttempts: 0, deadlineMs: CALL_DEADLINE_MS });
     expect(http.calls).toHaveLength(1);
   });
 
@@ -526,6 +536,296 @@ describe('response handling', () => {
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.data?.reason).not.toBe('invalid_query');
     expect(http.calls).toHaveLength(3);
+  });
+
+  it.each([
+    {
+      name: 'getWork',
+      routes: [{ match: dataCite('/dois'), respond: hang }],
+      call: (svc: DataCiteService, ctx: ReturnType<typeof createMockContext>) =>
+        svc.getWork('10.5061/dryad.234', ctx),
+    },
+    {
+      name: 'queryRecords',
+      routes: [{ match: dataCite('/dois'), respond: hang }],
+      call: (svc: DataCiteService, ctx: ReturnType<typeof createMockContext>) =>
+        svc.queryRecords('doi:"10.5061/dryad.234"', NODE_FIELDS, 5, ctx),
+    },
+    {
+      name: 'hydrate',
+      routes: [{ match: dataCite('/dois'), respond: hang }],
+      call: (svc: DataCiteService, ctx: ReturnType<typeof createMockContext>) =>
+        svc.hydrate(['10.5061/dryad.234'], NODE_FIELDS, ctx),
+    },
+    {
+      name: 'getEvents',
+      routes: [{ match: dataCite('/events'), respond: hang }],
+      call: (svc: DataCiteService, ctx: ReturnType<typeof createMockContext>) =>
+        svc.getEvents({ doi: '10.5061/dryad.234', relationTypeIds: ['cites'] }, ctx),
+    },
+    {
+      name: 'negotiate',
+      routes: [{ match: dataCite('/dois/text/x-bibliography/10.5061%2Fdryad.234'), respond: hang }],
+      call: (svc: DataCiteService, ctx: ReturnType<typeof createMockContext>) =>
+        svc.negotiate('10.5061/dryad.234', 'text/x-bibliography', {}, ctx),
+    },
+  ])(
+    'keeps the 20 s per-attempt timeout on non-search endpoint $name',
+    async ({ routes, call }) => {
+      fakeTimers();
+      const { http, svc } = build(routes);
+      const outcome = settle<unknown>(call(svc, createMockContext()));
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(http.calls).toHaveLength(1);
+      // After 20 s + max ~1.25 s backoff, attempt 2 has started.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(http.calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(24_000);
+      const error = errorOf(await outcome);
+      expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    },
+  );
+
+  it('retries fast transient 503 and network errors 3 times on searchRepositories within 45 s', async () => {
+    fakeTimers();
+    const { http, svc } = build([
+      once(dataCite('/repositories'), () => json({}, { status: 503 })),
+      once(dataCite('/repositories'), () => Promise.reject(new TypeError('network down'))),
+      { match: dataCite('/repositories'), respond: () => json({}, { status: 503 }) },
+    ]);
+    const outcome = settle(
+      svc.searchRepositories({ callerQuery: false, page: 1, size: 20 }, createMockContext()),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    const error = errorOf(await outcome);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('propagates caller cancellation without relabelling on work and repository searches', async () => {
+    fakeTimers();
+    const { http, svc } = build([
+      { match: dataCite('/dois'), respond: hang },
+      { match: dataCite('/repositories'), respond: hang },
+    ]);
+    for (const runSearch of [
+      (ctx: ReturnType<typeof createMockContext>) => svc.searchWorks(SEARCH, ctx),
+      (ctx: ReturnType<typeof createMockContext>) =>
+        svc.searchRepositories({ callerQuery: false, page: 1, size: 20 }, ctx),
+    ]) {
+      const controller = new AbortController();
+      const reason = new DOMException('Cancelled by caller.', 'AbortError');
+      const outcome = settle<unknown>(runSearch(createMockContext({ signal: controller.signal })));
+      await vi.advanceTimersByTimeAsync(10_000);
+      controller.abort(reason);
+      const result = await outcome;
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toBe(reason);
+    }
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each([
+    { endpoint: 'searchWorks', delayMs: 21_000 },
+    { endpoint: 'searchWorks', delayMs: 44_000 },
+    { endpoint: 'searchRepositories', delayMs: 21_000 },
+    { endpoint: 'searchRepositories', delayMs: 44_000 },
+  ] as const)(
+    'lets $endpoint succeed on attempt 1 in $delayMs ms using one pacer slot',
+    async ({ endpoint, delayMs }) => {
+      fakeTimers();
+      // One slot in 5 minutes: a second attempt would shed with rate_limited.
+      const pacer = createPacer({
+        name: 'one-search-slot',
+        limits: [{ requests: 1, perMs: 5 * MINUTE }],
+      });
+      disposables.push(pacer);
+      const { http, svc } = build(
+        [
+          { match: dataCite('/dois'), respond: delayed(delayMs, () => json(emptyDoiList())) },
+          {
+            match: dataCite('/repositories'),
+            respond: delayed(delayMs, () => json({ data: [], meta: { total: 0 } })),
+          },
+        ],
+        { pacer },
+      );
+      const outcome = settle<unknown>(
+        endpoint === 'searchWorks'
+          ? svc.searchWorks(SEARCH, createMockContext())
+          : svc.searchRepositories({ callerQuery: false, page: 1, size: 20 }, createMockContext()),
+      );
+      await vi.advanceTimersByTimeAsync(delayMs);
+      const settled = await outcome;
+      expect(settled.ok).toBe(true);
+      expect(http.calls).toHaveLength(1);
+    },
+  );
+
+  it('retries a fast 503 on searchWorks and lets the second attempt finish past 20 s', async () => {
+    fakeTimers();
+    const { http, svc } = build([
+      once(
+        dataCite('/dois'),
+        delayed(1_000, () => json({}, { status: 503 })),
+      ),
+      { match: dataCite('/dois'), respond: delayed(25_000, () => json(emptyDoiList())) },
+    ]);
+    const outcome = settle(svc.searchWorks(SEARCH, createMockContext()));
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect((await outcome).ok).toBe(true);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('maps hung searchWorks and searchRepositories timeouts to search_timeout with hint and cause', async () => {
+    fakeTimers();
+    const { http, svc } = build([
+      { match: dataCite('/dois'), respond: hang },
+      { match: dataCite('/repositories'), respond: hang },
+    ]);
+    const workHint = 'Retry the call; if it times out again, drop include_facets.';
+    const workOutcome = settle(svc.searchWorks(SEARCH, createMockContext(), workHint));
+    await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+    const workError = errorOf(await workOutcome);
+    expect(workError.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(workError.message).toBe('DataCite did not answer the search before the 45 s deadline.');
+    expect(workError.data).toEqual({
+      reason: 'search_timeout',
+      retryable: true,
+      recovery: { hint: workHint },
+    });
+    expect(workError.cause).toBeInstanceOf(McpError);
+    expect((workError.cause as McpError).data?.reason).toBe('retry_deadline_exceeded');
+    expect(http.calls).toHaveLength(1);
+
+    const repoOutcome = settle(
+      svc.searchRepositories({ callerQuery: false, page: 1, size: 20 }, createMockContext()),
+    );
+    await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+    const repoError = errorOf(await repoOutcome);
+    expect(repoError.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(repoError.message).toBe('DataCite did not answer the search before the 45 s deadline.');
+    expect(repoError.data).toEqual({ reason: 'search_timeout', retryable: true });
+    expect(repoError.cause).toBeInstanceOf(McpError);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('maps pre-call budget exhaustion and persistent HTTP 504 on searchWorks to search_timeout', async () => {
+    fakeTimers();
+    const { http, svc } = build([
+      { match: dataCite('/dois'), respond: () => json({ errors: [] }, { status: 504 }) },
+    ]);
+    const expiredCtx = createMockContext();
+    vi.setSystemTime(Date.now() + CALL_DEADLINE_MS);
+    const preCall = errorOf(await settle(svc.searchWorks(SEARCH, expiredCtx)));
+    expect(preCall.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(preCall.message).toBe('DataCite did not answer the search before the 45 s deadline.');
+    expect(preCall.data).toEqual({ reason: 'search_timeout', retryable: true });
+    expect((preCall.cause as McpError).data).toEqual({
+      retryAttempts: 0,
+      deadlineMs: CALL_DEADLINE_MS,
+    });
+    expect(http.calls).toHaveLength(0);
+
+    const gatewayOutcome = settle(svc.searchWorks(SEARCH, createMockContext()));
+    await vi.advanceTimersByTimeAsync(10_000);
+    const gateway = errorOf(await gatewayOutcome);
+    expect(gateway.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(gateway.message).toBe('DataCite timed out answering the search (HTTP 504).');
+    expect(gateway.data).toEqual({ reason: 'search_timeout', retryable: true });
+    expect((gateway.cause as McpError).data?.status).toBe(504);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('uses caller-readable upstream operation names on deadline expiry, exhaustion, and logs', async () => {
+    fakeTimers();
+    const { svc } = build([
+      { match: dataCite('/dois'), respond: hang },
+      { match: dataCite('/events'), respond: hang },
+      { match: dataCite('/dois/text/x-bibliography/10.5061%2Fdryad.234'), respond: hang },
+    ]);
+    const nonSearchCases: Array<{
+      call: (ctx: ReturnType<typeof createMockContext>) => Promise<unknown>;
+      forbidden: string;
+      label: string;
+    }> = [
+      {
+        label: 'DataCite work lookup',
+        forbidden: 'getWork',
+        call: (ctx) => svc.getWork('10.5061/dryad.234', ctx),
+      },
+      {
+        label: 'DataCite record lookup',
+        forbidden: 'getRecord',
+        call: (ctx) => svc.getRecord('10.5061/dryad.234', NODE_FIELDS, ctx),
+      },
+      {
+        label: 'DataCite reverse-relation lookup',
+        forbidden: 'queryRecords',
+        call: (ctx) => svc.queryRecords('doi:"10.5061/dryad.234"', NODE_FIELDS, 5, ctx),
+      },
+      {
+        label: 'DataCite batch lookup',
+        forbidden: 'hydrate',
+        call: (ctx) => svc.hydrate(['10.5061/dryad.234'], NODE_FIELDS, ctx),
+      },
+      {
+        label: 'DataCite Event Data lookup',
+        forbidden: 'getEvents',
+        call: (ctx) => svc.getEvents({ doi: '10.5061/dryad.234', relationTypeIds: ['cites'] }, ctx),
+      },
+      {
+        label: 'DataCite content negotiation',
+        forbidden: 'negotiate',
+        call: (ctx) => svc.negotiate('10.5061/dryad.234', 'text/x-bibliography', {}, ctx),
+      },
+    ];
+    for (const item of nonSearchCases) {
+      const outcome = settle(item.call(createMockContext()));
+      await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+      const error = errorOf(await outcome);
+      expect(error.message).toContain(item.label);
+      expect(error.message).not.toContain(item.forbidden);
+    }
+
+    const failing = build([
+      { match: dataCite('/dois'), respond: () => json({}, { status: 503 }) },
+      { match: dataCite('/repositories'), respond: () => json({}, { status: 503 }) },
+    ]);
+    const work503 = settle(failing.svc.searchWorks(SEARCH, createMockContext()));
+    const repo503 = settle(
+      failing.svc.searchRepositories(
+        { callerQuery: false, page: 1, size: 20 },
+        createMockContext(),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(errorOf(await work503).data?.operation).toBe('DataCite work search');
+    expect(errorOf(await repo503).data?.operation).toBe('DataCite repository search');
+
+    const auxHttp = createFetchMock([
+      { match: doiRa('10.1038/nature12373'), respond: fixtureResponse('doi-ra/crossref.json') },
+      {
+        match: onPath('https://api.ror.org', '/v2/organizations'),
+        respond: json({ number_of_results: 0, items: [] }),
+      },
+    ]);
+    const auxCache = createResponseCache();
+    const ra = buildRa(auxHttp, auxCache);
+    const ror = new RorService({
+      fetch: auxHttp.fetch,
+      cache: auxCache,
+      pacer: fastPacer('ror-label-test'),
+      version: TEST_VERSION,
+    });
+    disposables.push(ror);
+    const auxCtx = createMockContext();
+    await ra.classifyMiss('10.1038/nature12373', auxCtx);
+    await ror.resolveFunder('10.13039/501100001659', auxCtx);
+    const loggedOps = (auxCtx.log as MockContextLogger).calls
+      .map((entry) => (entry.data as { operation?: string } | undefined)?.operation)
+      .filter((op): op is string => op !== undefined);
+    expect(loggedOps).toEqual(['doi.org registration-agency lookup', 'ROR funder lookup']);
   });
 });
 
@@ -645,7 +945,7 @@ describe('redirects', () => {
 
   it('degrades a redirected registration-agency lookup to unclassified after one request', async () => {
     const http = createFetchMock([{ match: doiRa('10.5555/x'), respond: redirect }]);
-    const ra = buildRa(http, new TtlCache<CachedResponse>());
+    const ra = buildRa(http, createResponseCache());
     await expect(ra.classifyMiss('10.5555/x', createMockContext())).resolves.toEqual({
       missReason: 'unclassified',
     });

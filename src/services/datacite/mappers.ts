@@ -17,6 +17,7 @@ import type {
   RawDoiAttributes,
   RawDoiResource,
   RawGeoLocation,
+  RawProviderResource,
   RawPublisher,
   SearchInclude,
 } from './types.js';
@@ -214,6 +215,26 @@ function mapWithdrawal(dates: RawDate[] | null | undefined): Withdrawal | undefi
   return withdrawal;
 }
 
+/**
+ * First usable deposited `Issued` date, trimmed and verbatim. Skips blank/null
+ * entries, DataCite Appendix 3 unknown-value codes, and year-only values that
+ * merely repeat `publicationYear`.
+ */
+function mapIssued(
+  dates: RawDate[] | null | undefined,
+  pubYear: number | undefined,
+): string | undefined {
+  const yearStr = pubYear === undefined ? undefined : String(pubYear);
+  for (const raw of dates ?? []) {
+    if (text(raw.dateType) !== 'Issued') continue;
+    const date = text(raw.date);
+    if (!date || unknownValueMarker(date)) continue;
+    if (yearStr !== undefined && date === yearStr) continue;
+    return date;
+  }
+  return undefined;
+}
+
 function mapContainer(raw: RawContainer | null | undefined) {
   const container = {
     ...opt('type', text(raw?.type)),
@@ -263,6 +284,8 @@ export interface WorkRow {
   fundingReferences?: ReturnType<typeof mapFunding>;
   /** Set only when the search has a `bbox`: whether one of the work's own locations lies in or intersects it. */
   inBbox?: boolean;
+  /** First informative deposited `Issued` date verbatim; absent when missing or identical to `publicationYear`. */
+  issued?: string;
   landingUrl?: string;
   licenses: string[];
   providerId?: string;
@@ -328,6 +351,7 @@ export function mapWorkRow(
       ? `${sliceSafe(description, SNIPPET_LENGTH).trimEnd()}…`
       : description;
   const rightsUris = texts(a.rightsList?.map((r) => r.rightsUri));
+  const pubYear = publicationYear(a);
   return {
     doi: recordDoi(record),
     ...opt('title', firstTitle(a)),
@@ -335,7 +359,8 @@ export function mapWorkRow(
     creatorCount: creators.length,
     ...opt('creatorIdentifiers', creatorIdentifiers),
     ...(include?.includes('fundingReferences') && { fundingReferences: mapFunding(a) }),
-    ...opt('publicationYear', publicationYear(a)),
+    ...opt('publicationYear', pubYear),
+    ...opt('issued', mapIssued(a.dates, pubYear)),
     ...opt('resourceTypeGeneral', text(a.types?.resourceTypeGeneral)),
     ...opt('resourceType', text(a.types?.resourceType)),
     ...opt('publisher', publisherName(a)),
@@ -473,6 +498,7 @@ function mapGeoLocation(raw: RawGeoLocation, omitPolygon: () => void) {
 
 /** Caps on the long lists of a full record; the full count is always reported. */
 export const RECORD_LIST_CAPS = {
+  contentUrls: 100,
   creators: 100,
   contributors: 100,
   relatedIdentifiers: 100,
@@ -480,6 +506,7 @@ export const RECORD_LIST_CAPS = {
   subjects: 100,
   fundingReferences: 100,
   geoLocations: 50,
+  sizes: 100,
 } as const;
 
 /** Where one relation type's `relatedIdentifiers` continue past the default cap. */
@@ -528,6 +555,15 @@ function countRelationTypes(entries: readonly { relationType: string }[]): Map<s
   const counts = new Map<string, number>();
   for (const { relationType } of entries) {
     counts.set(relationType, (counts.get(relationType) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Entries per deposited format in first-seen order. A Map: formats are depositor text, so `constructor`/`__proto__` stay own keys. */
+function countFormats(entries: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const format of entries) {
+    counts.set(format, (counts.get(format) ?? 0) + 1);
   }
   return counts;
 }
@@ -593,7 +629,11 @@ export function mapWork(
   // Matched exactly: the upstream stores relationType case-sensitively, as relatedIdentifierCounts keys it.
   const relationFilter = selection?.relationTypes && new Set<string>(selection.relationTypes);
 
-  const contentUrls = texts(Array.isArray(a.contentUrl) ? a.contentUrl : [a.contentUrl]);
+  const contentUrls = cap(
+    'contentUrls',
+    texts(Array.isArray(a.contentUrl) ? a.contentUrl : [a.contentUrl]),
+  );
+  const formatCounts = countFormats(texts(a.formats));
   const publisherRor =
     typeof a.publisher === 'object' && a.publisher
       ? depositedRor(a.publisher.publisherIdentifier, a.publisher.publisherIdentifierScheme)
@@ -604,7 +644,7 @@ export function mapWork(
   const work = {
     doiUrl: doiUrl(doi),
     ...opt('landingUrl', text(a.url)),
-    ...(contentUrls.length > 0 && { contentUrls }),
+    ...((contentUrls.length > 0 || selection?.list === 'contentUrls') && { contentUrls }),
     titles: (a.titles ?? []).flatMap((t) => {
       const title = plainTextOrUnknown(t.title);
       return title
@@ -680,8 +720,9 @@ export function mapWork(
       return Object.keys(entry).length > 0 ? [entry] : [];
     }),
     metadataLicense: 'CC0-1.0' as const,
-    sizes: texts(a.sizes),
-    formats: texts(a.formats),
+    sizes: cap('sizes', texts(a.sizes)),
+    formats: [...formatCounts.keys()],
+    formatCounts: Object.fromEntries(formatCounts),
     alternateIdentifiers: (a.identifiers ?? []).flatMap((i) => {
       const identifier = text(i.identifier);
       const identifierType = text(i.identifierType);
@@ -775,14 +816,20 @@ export function mapWork(
 
 // ─── Repositories ───────────────────────────────────────────────────────────
 
-/** One `/repositories` account. */
-export function mapRepository(resource: RawClientResource) {
+/** One `/repositories` account, with its parent provider's name when included. */
+export function mapRepository(
+  resource: RawClientResource,
+  providers?: ReadonlyMap<string, RawProviderResource>,
+) {
   const a = resource.attributes;
+  const providerId = text(resource.relationships?.provider?.data?.id);
+  const provider = providerId ? providers?.get(providerId) : undefined;
   return {
     repositoryId: resource.id,
     name: text(a.name) ?? resource.id,
     ...opt('alternateName', text(a.alternateName)),
-    ...opt('providerId', resource.relationships?.provider?.data?.id),
+    ...opt('providerId', providerId),
+    ...opt('providerName', text(provider?.attributes?.name)),
     ...opt('clientType', text(a.clientType)),
     repositoryTypes: texts(a.repositoryType),
     certificates: texts(a.certificate),
@@ -795,5 +842,100 @@ export function mapRepository(resource: RawClientResource) {
     ...opt('description', text(a.description)),
     ...opt('year', typeof a.year === 'number' ? a.year : undefined),
     ...opt('isActive', typeof a.isActive === 'boolean' ? a.isActive : undefined),
+  };
+}
+
+// ─── Over-time series ───────────────────────────────────────────────────────
+
+/** Citations reported for one four-digit calendar year. */
+export interface OverTimeYear {
+  total: number;
+  year: number;
+}
+
+/** Repository-reported views or downloads for one calendar month (`YYYY-MM`). */
+export interface OverTimeMonth {
+  total: number;
+  yearMonth: string;
+}
+
+/** Normalized per-year citation and per-month view/download series from `/dois/{doi}`. */
+export interface OverTime {
+  citations: OverTimeYear[];
+  citationsWithoutYear?: number;
+  downloads: OverTimeMonth[];
+  views: OverTimeMonth[];
+}
+
+const FOUR_DIGIT_YEAR_RE = /^[1-9]\d{3}$/;
+const YEAR_MONTH_RE = /^[1-9]\d{3}-(?:0[1-9]|1[0-2])$/;
+
+/** Non-negative safe integer total, normalizing `-0` to `0`, else `undefined`. */
+const nonNegativeInteger = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value === 0
+      ? 0
+      : value
+    : undefined;
+
+/** A valid four-digit calendar year (`1000`–`9999`), else `undefined`. */
+function calendarYear(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 1000 && raw <= 9999 ? raw : undefined;
+  }
+  if (typeof raw !== 'string') return;
+  const trimmed = raw.trim();
+  return FOUR_DIGIT_YEAR_RE.test(trimmed) ? Number(trimmed) : undefined;
+}
+
+/** Merges duplicate valid `YYYY-MM` entries by summing totals and sorts chronologically. */
+function mapMonthlySeries(
+  raw: RawDoiAttributes['viewsOverTime'] | RawDoiAttributes['downloadsOverTime'],
+): OverTimeMonth[] {
+  if (!Array.isArray(raw)) return [];
+  const totals = new Map<string, number>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const total = nonNegativeInteger(entry.total);
+    if (total === undefined || typeof entry.yearMonth !== 'string') continue;
+    const yearMonth = entry.yearMonth.trim();
+    if (!YEAR_MONTH_RE.test(yearMonth)) continue;
+    totals.set(yearMonth, (totals.get(yearMonth) ?? 0) + total);
+  }
+  return [...totals.entries()]
+    .map(([yearMonth, total]) => ({ yearMonth, total }))
+    .sort((a, b) => (a.yearMonth < b.yearMonth ? -1 : a.yearMonth > b.yearMonth ? 1 : 0));
+}
+
+/**
+ * Normalizes `/dois/{doi}` over-time series: merges duplicate years/months,
+ * sorts ascending, folds `"0000"`/0/blank/invalid citation years into
+ * `citationsWithoutYear` (omitted when 0), drops invalid `yearMonth` or total
+ * entries, and preserves empty arrays as `[]`.
+ */
+export function mapOverTime(attributes: RawDoiAttributes): OverTime {
+  const citationTotals = new Map<number, number>();
+  let citationsWithoutYear = 0;
+  if (Array.isArray(attributes.citationsOverTime)) {
+    for (const entry of attributes.citationsOverTime) {
+      if (!entry || typeof entry !== 'object') continue;
+      const total = nonNegativeInteger(entry.total);
+      if (total === undefined) continue;
+      const year = calendarYear(entry.year);
+      if (year === undefined) {
+        citationsWithoutYear += total;
+      } else {
+        citationTotals.set(year, (citationTotals.get(year) ?? 0) + total);
+      }
+    }
+  }
+  const citations = [...citationTotals.entries()]
+    .map(([year, total]) => ({ year, total }))
+    .sort((a, b) => a.year - b.year);
+  return {
+    citations,
+    ...(citationsWithoutYear > 0 && { citationsWithoutYear }),
+    views: mapMonthlySeries(attributes.viewsOverTime),
+    downloads: mapMonthlySeries(attributes.downloadsOverTime),
   };
 }

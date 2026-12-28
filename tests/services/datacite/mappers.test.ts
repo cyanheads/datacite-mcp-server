@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { flattenInline, tableCell } from '@/mcp-server/tools/definitions/_text.js';
 import {
   firstTitle,
+  mapOverTime,
   mapRepository,
   mapWork,
   mapWorkRow,
@@ -21,6 +22,7 @@ import type {
   RawDoiAttributes,
   RawDoiList,
   RawDoiResource,
+  RawProviderResource,
   RawRepositoryList,
 } from '@/services/datacite/types.js';
 import { fixtureJson } from '../../helpers/fixtures.js';
@@ -240,6 +242,7 @@ describe('mapWork', () => {
       metadataLicense: 'CC0-1.0',
       sizes: ['2123413 bytes'],
       formats: [],
+      formatCounts: {},
       alternateIdentifiers: [],
       relatedIdentifiers: [
         {
@@ -823,6 +826,163 @@ describe('mapWork', () => {
     expect(listed.work.contentUrls).toEqual(['https://x.org/a', 'https://x.org/b']);
   });
 
+  it('deduplicates trimmed non-blank formats in first-deposited order with prototype-safe formatCounts', () => {
+    const { work } = mapWork(
+      record({
+        formats: [
+          '  text/csv  ',
+          '',
+          '   ',
+          'TEXT/CSV',
+          'text/csv',
+          'application/json',
+          'TEXT/CSV',
+        ],
+      }),
+      undefined,
+    );
+    expect(work.formats).toEqual(['text/csv', 'TEXT/CSV', 'application/json']);
+    expect(work.formatCounts).toEqual({
+      'text/csv': 2,
+      'TEXT/CSV': 2,
+      'application/json': 1,
+    });
+
+    const empty = mapWork(record({ formats: ['', '   '] }), undefined);
+    expect(empty.work.formats).toEqual([]);
+    expect(empty.work.formatCounts).toEqual({});
+
+    const proto = mapWork(
+      record({ formats: ['constructor', '__proto__', 'toString', 'constructor'] }),
+      undefined,
+    );
+    expect(proto.work.formats).toEqual(['constructor', '__proto__', 'toString']);
+    expect(Object.entries(proto.work.formatCounts)).toEqual([
+      ['constructor', 2],
+      ['__proto__', 1],
+      ['toString', 1],
+    ]);
+    expect(Object.getPrototypeOf(proto.work.formatCounts)).toBe(Object.prototype);
+  });
+
+  it('caps and pages sizes at 100 and deduplicates Dataverse multi-file formats', () => {
+    expect(RECORD_LIST_CAPS.sizes).toBe(100);
+
+    // 10.25625/pvfzce shape: 632 sizes and 632 identical text/csv formats
+    const pvfzce = mapWork(
+      record({
+        doi: '10.25625/pvfzce',
+        sizes: Array.from({ length: 632 }, (_, i) => `${1000 + i}`),
+        formats: Array.from({ length: 632 }, () => 'text/csv'),
+      }),
+      undefined,
+    );
+    expect(pvfzce.work.sizes).toHaveLength(100);
+    expect(pvfzce.work.formats).toEqual(['text/csv']);
+    expect(pvfzce.work.formatCounts).toEqual({ 'text/csv': 632 });
+    expect(pvfzce.truncatedLists).toEqual([
+      { field: 'sizes', shown: 100, total: 632, nextOffset: 100 },
+    ]);
+
+    // 10.7910/dvn/2rt5jc shape: 854 sizes, 3 distinct formats in first-deposited order
+    const dvn2 = mapWork(
+      record({
+        doi: '10.7910/dvn/2rt5jc',
+        sizes: Array.from({ length: 854 }, (_, i) => `${i + 1}`),
+        formats: [
+          ...Array.from({ length: 323 }, () => 'application/octet-stream'),
+          ...Array.from({ length: 530 }, () => 'image/bmp'),
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ],
+      }),
+      undefined,
+    );
+    expect(dvn2.work.sizes).toHaveLength(100);
+    expect(dvn2.work.formats).toEqual([
+      'application/octet-stream',
+      'image/bmp',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ]);
+    expect(dvn2.work.formatCounts).toEqual({
+      'application/octet-stream': 323,
+      'image/bmp': 530,
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 1,
+    });
+    expect(dvn2.truncatedLists).toEqual([
+      { field: 'sizes', shown: 100, total: 854, nextOffset: 100 },
+    ]);
+
+    // Exact cap (100) stays untruncated; 101 valid entries with blanks page cleanly
+    const exact = mapWork(
+      record({ sizes: Array.from({ length: 100 }, (_, i) => `${i} B`) }),
+      undefined,
+    );
+    expect(exact.work.sizes).toHaveLength(100);
+    expect(exact.truncatedLists).toEqual([]);
+
+    const withBlanks = record({
+      sizes: [' ', ...Array.from({ length: 101 }, (_, i) => ` ${i} B `), ''],
+    });
+    const page2 = mapWork(withBlanks, undefined, { list: 'sizes', offset: 100 });
+    expect(page2.work.sizes).toEqual(['100 B']);
+    expect(page2.listPage).toEqual({ list: 'sizes', offset: 100, total: 101 });
+    expect(page2.truncatedLists).toEqual([]);
+
+    const past = mapWork(withBlanks, undefined, { list: 'sizes', offset: 101 });
+    expect(past.work.sizes).toEqual([]);
+    expect(past.listPage).toEqual({ list: 'sizes', offset: 101, total: 101 });
+  });
+
+  it('caps and pages contentUrls at 100, omitting when unselected and empty but returning [] when selected', () => {
+    expect(RECORD_LIST_CAPS.contentUrls).toBe(100);
+
+    // 10.57761/8dea-wf98 shape: 995 URLs
+    const urls = Array.from({ length: 995 }, (_, i) => `https://redivis.test/t/${i}`);
+    const many = record({ contentUrl: ['  ', ...urls, ''] });
+    const capped = mapWork(many, undefined);
+    expect(capped.work.contentUrls).toEqual(urls.slice(0, 100));
+    expect(capped.truncatedLists).toEqual([
+      { field: 'contentUrls', shown: 100, total: 995, nextOffset: 100 },
+    ]);
+
+    const page2 = mapWork(many, undefined, { list: 'contentUrls', offset: 100 });
+    expect(page2.work.contentUrls).toEqual(urls.slice(100, 200));
+    expect(page2.listPage).toEqual({
+      list: 'contentUrls',
+      offset: 100,
+      total: 995,
+      nextOffset: 200,
+    });
+    expect(page2.truncatedLists).toEqual([]);
+
+    const past = mapWork(many, undefined, { list: 'contentUrls', offset: 995 });
+    expect(past.work.contentUrls).toEqual([]);
+    expect(past.listPage).toEqual({ list: 'contentUrls', offset: 995, total: 995 });
+
+    // Exact cap (100) stays untruncated
+    const exact = mapWork(record({ contentUrl: urls.slice(0, 100) }), undefined);
+    expect(exact.work.contentUrls).toHaveLength(100);
+    expect(exact.truncatedLists).toEqual([]);
+
+    // Single string contentUrl selected at offset 0 and past end
+    const single = record({ contentUrl: ' https://x.org/only.csv ' });
+    expect(mapWork(single, undefined, { list: 'contentUrls', offset: 0 })).toMatchObject({
+      work: { contentUrls: ['https://x.org/only.csv'] },
+      listPage: { list: 'contentUrls', offset: 0, total: 1 },
+    });
+    expect(mapWork(single, undefined, { list: 'contentUrls', offset: 1 })).toMatchObject({
+      work: { contentUrls: [] },
+      listPage: { list: 'contentUrls', offset: 1, total: 1 },
+    });
+
+    // Absent / blank contentUrl: omitted when unselected, [] with listPage when selected
+    const empty = record({ contentUrl: [' ', ''] });
+    expect(mapWork(empty, undefined).work).not.toHaveProperty('contentUrls');
+    const emptySelected = mapWork(empty, undefined, { list: 'contentUrls', offset: 0 });
+    expect(emptySelected.work.contentUrls).toEqual([]);
+    expect(emptySelected.listPage).toEqual({ list: 'contentUrls', offset: 0, total: 0 });
+  });
+
   it('keeps a non-ROR publisher identifier out of rorId', () => {
     const { work } = mapWork(
       record({
@@ -874,6 +1034,81 @@ describe('mapRepository', () => {
       subjects: [],
       language: [],
     });
+  });
+
+  it('maps providerName from included provider attributes.name, never displayName, and omits when absent or blank', () => {
+    const oxford: RawClientResource = {
+      id: 'figshare.oxford',
+      type: 'repositories',
+      attributes: { name: 'University of Oxford', clientType: 'repository', isActive: true },
+      relationships: { provider: { data: { id: 'qdjk', type: 'providers' } } },
+    };
+    const azad: RawClientResource = {
+      id: 'rhtq.nvhbcr',
+      type: 'repositories',
+      attributes: { name: 'Azad Repo' },
+      relationships: { provider: { data: { id: 'rhtq', type: 'providers' } } },
+    };
+    const blankProviderName: RawClientResource = {
+      id: 'blank.repo',
+      type: 'repositories',
+      attributes: { name: 'Blank Provider Repo' },
+      relationships: { provider: { data: { id: 'blankp', type: 'providers' } } },
+    };
+    const missingProvider: RawClientResource = {
+      id: 'missing.repo',
+      type: 'repositories',
+      attributes: { name: 'Missing Provider Repo' },
+      relationships: { provider: { data: { id: 'nope', type: 'providers' } } },
+    };
+    const providers = new Map<string, RawProviderResource>([
+      [
+        'qdjk',
+        {
+          id: 'qdjk',
+          type: 'providers',
+          attributes: { name: ' University of Oxford ', displayName: 'University of Oxford' },
+        },
+      ],
+      [
+        'rhtq',
+        {
+          id: 'rhtq',
+          type: 'providers',
+          attributes: {
+            name: 'Central Library, Islamic Azad University',
+            displayName: 'Azad Central Library',
+          },
+        },
+      ],
+      [
+        'blankp',
+        {
+          id: 'blankp',
+          type: 'providers',
+          attributes: { name: '   ', displayName: 'Should Never Be Used' },
+        },
+      ],
+    ]);
+
+    expect(mapRepository(oxford, providers)).toMatchObject({
+      repositoryId: 'figshare.oxford',
+      providerId: 'qdjk',
+      providerName: 'University of Oxford',
+    });
+    expect(mapRepository(azad, providers)).toMatchObject({
+      repositoryId: 'rhtq.nvhbcr',
+      providerId: 'rhtq',
+      providerName: 'Central Library, Islamic Azad University',
+    });
+    expect(mapRepository(blankProviderName, providers)).not.toHaveProperty('providerName');
+    expect(mapRepository(missingProvider, providers)).not.toHaveProperty('providerName');
+    expect(
+      mapRepository(
+        { id: 'no.prov', type: 'repositories', attributes: { name: 'No Prov' } },
+        providers,
+      ),
+    ).not.toHaveProperty('providerName');
   });
 });
 
@@ -1452,5 +1687,341 @@ describe('DataCite Schema 4.6 unknown-value codes', () => {
     expect(work.creators[3]?.name).toBe(
       'Unknown value (:unav — value unavailable, possibly unknown)',
     );
+  });
+});
+
+describe('mapWorkRow issued', () => {
+  it('leaves issued absent when dates contain no Issued entry or are absent', () => {
+    expect(mapWorkRow(record({}), new Map())).not.toHaveProperty('issued');
+    expect(
+      mapWorkRow(
+        record({
+          publicationYear: 2026,
+          dates: [
+            { date: '2026-04-24', dateType: 'Available' },
+            { date: '2026-04-23', dateType: 'Created' },
+            { date: '2026-05-01', dateType: 'Updated' },
+            { date: '2026-06-01', dateType: 'Withdrawn' },
+          ],
+        }),
+        new Map(),
+      ),
+    ).not.toHaveProperty('issued');
+  });
+
+  it.each([
+    {
+      name: 'full ISO date differing from created day',
+      attributes: {
+        publicationYear: 2026,
+        created: '2026-04-23T23:02:04Z',
+        dates: [{ date: '2026-04-24', dateType: 'Issued' }],
+      },
+      expected: '2026-04-24',
+    },
+    {
+      name: 'year-month',
+      attributes: {
+        publicationYear: 2026,
+        dates: [{ date: '2026-04', dateType: 'Issued' }],
+      },
+      expected: '2026-04',
+    },
+    {
+      name: 'ISO timestamp',
+      attributes: {
+        publicationYear: 2026,
+        dates: [{ date: '2026-10-12T14:28:33Z', dateType: 'Issued' }],
+      },
+      expected: '2026-10-12T14:28:33Z',
+    },
+    {
+      name: 'date range',
+      attributes: {
+        publicationYear: 2020,
+        dates: [{ date: '2020/2021', dateType: 'Issued' }],
+      },
+      expected: '2020/2021',
+    },
+    {
+      name: 'year-only differing from publicationYear',
+      attributes: {
+        publicationYear: 2020,
+        dates: [{ date: '2019', dateType: 'Issued' }],
+      },
+      expected: '2019',
+    },
+    {
+      name: 'year-only without publicationYear',
+      attributes: {
+        dates: [{ date: '2019', dateType: 'Issued' }],
+      },
+      expected: '2019',
+    },
+    {
+      name: 'trimmed date and padded dateType',
+      attributes: {
+        publicationYear: 2026,
+        dates: [{ date: '  2026-04-24  ', dateType: ' Issued ' }],
+      },
+      expected: '2026-04-24',
+    },
+    {
+      name: 'literal None without Appendix 3 colon is kept verbatim',
+      attributes: {
+        publicationYear: 2026,
+        dates: [{ date: 'None', dateType: 'Issued' }],
+      },
+      expected: 'None',
+    },
+  ])('maps $name verbatim onto row.issued', ({ attributes, expected }) => {
+    expect(mapWorkRow(record(attributes), new Map()).issued).toBe(expected);
+  });
+
+  it('picks the first informative Issued entry on multi-Issued records and skips unusable entries', () => {
+    // Recorded shape of 10.20381/ruor-20754.
+    const multiFirst = mapWorkRow(
+      record({
+        publicationYear: 2017,
+        dates: [
+          { date: '2017-08-03', dateType: 'Issued' },
+          { date: '2017-08-03', dateType: 'Available' },
+          { date: '2017', dateType: 'Issued' },
+        ],
+      }),
+      new Map(),
+    );
+    expect(multiFirst.issued).toBe('2017-08-03');
+
+    // Year duplicate first, then informative date.
+    const multiSecond = mapWorkRow(
+      record({
+        publicationYear: 2017,
+        dates: [
+          { date: '2017', dateType: 'Issued' },
+          { date: '2017-08-03', dateType: 'Issued' },
+        ],
+      }),
+      new Map(),
+    );
+    expect(multiSecond.issued).toBe('2017-08-03');
+
+    // Blank, null, missing, Appendix 3 unknown-value codes, and publicationYear duplicate before a usable entry.
+    const skipped = mapWorkRow(
+      record({
+        publicationYear: 2026,
+        dates: [
+          { date: '', dateType: 'Issued' },
+          { date: '   ', dateType: 'Issued' },
+          { date: null, dateType: 'Issued' },
+          { dateType: 'Issued' },
+          { date: ':unav', dateType: 'Issued' },
+          { date: '(:unkn)', dateType: 'Issued' },
+          { date: ' :NONE ', dateType: 'Issued' },
+          { date: '(:tba)', dateType: 'Issued' },
+          { date: '2026', dateType: 'Issued' },
+          { date: ' 2026-04-24 ', dateType: 'Issued' },
+        ],
+      }),
+      new Map(),
+    );
+    expect(skipped.issued).toBe('2026-04-24');
+  });
+
+  it('omits issued when every Issued entry is blank, unknown-value, or equal to publicationYear', () => {
+    for (const attributes of [
+      { publicationYear: 2026, dates: [{ date: '2026', dateType: 'Issued' }] },
+      { publicationYear: '2026', dates: [{ date: ' 2026 ', dateType: 'Issued' }] },
+      {
+        publicationYear: 2026,
+        dates: [
+          { date: '', dateType: 'Issued' },
+          { date: null, dateType: 'Issued' },
+          { date: ':unav', dateType: 'Issued' },
+          { date: '(:unkn)', dateType: 'Issued' },
+        ],
+      },
+    ] satisfies RawDoiAttributes[]) {
+      expect(mapWorkRow(record(attributes), new Map())).not.toHaveProperty('issued');
+    }
+  });
+});
+
+describe('mapOverTime', () => {
+  // Verbatim captured live from /dois/10.5061%2Fdryad.234 (2026-12-28).
+  const DRYAD_234_CITATIONS = [
+    { year: '0000', total: 1 },
+    { year: '2015', total: 1 },
+    { year: '2016', total: 12 },
+    { year: '2017', total: 11 },
+    { year: '2018', total: 11 },
+    { year: '2019', total: 1 },
+    { year: '2020', total: 4 },
+    { year: '2022', total: 55 },
+    { year: '2023', total: 31 },
+    { year: '2024', total: 42 },
+    { year: '2025', total: 57 },
+    { year: '2026', total: 54 },
+  ];
+  const parseMonthly = (encoded: string) =>
+    encoded.split(',').map((pair) => {
+      const [yearMonth, total] = pair.split(':');
+      return { yearMonth: yearMonth!, total: Number(total) };
+    });
+  const DRYAD_234_VIEWS = parseMonthly(
+    '2010-11:95,2010-12:75,2011-01:126,2011-02:79,2011-04:93,2011-05:127,2011-06:123,2011-07:120,2011-08:119,2011-09:114,2011-10:98,2011-11:134,2011-12:86,2012-01:207,2012-02:134,2012-03:192,2012-04:56,2013-04:4,2014-01:262,2014-03:360,2014-04:374,2014-08:229,2014-10:232,2014-11:230,2014-12:312,2015-01:211,2015-02:303,2015-03:311,2015-04:280,2015-05:280,2015-06:269,2015-07:262,2015-08:226,2015-09:335,2015-10:312,2015-11:242,2015-12:222,2016-01:276,2016-02:295,2016-03:279,2016-04:184,2016-05:262,2016-06:219,2016-07:196,2016-08:223,2016-09:280,2016-10:199,2016-11:373,2016-12:263,2017-01:327,2017-02:355,2017-03:412,2017-04:368,2017-05:358,2017-06:259,2017-07:268,2017-08:358,2017-09:369,2017-10:310,2017-12:264,2018-01:330,2018-02:364,2018-03:293,2018-04:338,2018-05:333,2018-06:31,2018-09:217,2018-10:341,2018-11:343,2018-12:287,2019-01:299,2019-02:305,2019-03:377,2019-04:389,2019-05:356,2019-06:285,2019-07:327,2019-08:388,2019-09:77,2019-10:362,2019-12:354,2020-01:364,2020-02:414,2020-03:477,2020-04:616,2020-05:515,2020-06:537,2020-07:456,2020-08:177,2020-09:412,2020-10:378,2020-11:418,2020-12:332,2021-01:346,2021-02:292,2021-03:520,2021-04:517,2021-05:427,2021-06:488,2021-07:362,2021-08:433,2021-09:477,2021-10:461,2021-11:800,2021-12:347,2022-01:535,2022-02:569,2022-03:483,2022-04:505,2022-05:556,2022-06:443,2022-07:460,2022-08:690,2022-09:550,2022-10:536,2022-11:644,2022-12:471,2023-01:605,2023-02:517,2023-03:771,2023-04:528,2023-05:414,2023-06:589,2023-07:528,2023-08:634,2023-09:879,2023-10:977,2023-11:1716,2023-12:164,2024-01:431,2024-02:496,2024-03:527,2024-04:429,2024-05:575,2024-06:413,2024-07:420,2024-08:367,2024-09:384,2024-10:518,2024-12:305,2025-01:390,2025-02:556,2025-03:560,2025-04:527,2025-05:694,2025-06:733,2025-08:519,2025-09:685,2025-10:705,2025-11:578,2025-12:547,2026-01:568,2026-02:575,2026-03:687,2026-04:786,2026-05:699,2026-06:617,2026-07:626,2026-08:602,2026-09:653,2026-10:672,2026-11:608',
+  );
+  const DRYAD_234_DOWNLOADS = parseMonthly(
+    '2010-11:88,2010-12:64,2011-01:107,2011-02:67,2011-03:83,2011-04:74,2011-05:112,2011-06:101,2011-07:104,2011-08:107,2011-09:96,2011-10:78,2011-11:107,2011-12:59,2012-01:104,2012-02:102,2012-03:108,2012-04:32,2014-01:177,2014-02:221,2014-04:226,2014-05:244,2014-08:191,2014-10:186,2014-11:187,2014-12:134,2015-01:160,2015-02:254,2015-03:202,2015-04:201,2015-05:187,2015-06:172,2015-07:199,2015-08:147,2015-09:279,2015-10:226,2015-11:172,2015-12:161,2016-01:186,2016-02:208,2016-03:206,2016-04:127,2016-05:181,2016-06:147,2016-07:137,2016-08:150,2016-09:182,2016-10:143,2016-11:251,2016-12:174,2017-01:229,2017-02:255,2017-03:313,2017-04:273,2017-05:260,2017-06:169,2017-07:171,2017-08:236,2017-09:246,2017-10:216,2017-12:166,2018-01:174,2018-02:219,2018-03:196,2018-04:202,2018-05:155,2018-06:3,2018-09:136,2018-10:206,2018-11:208,2018-12:174,2019-01:190,2019-02:205,2019-03:239,2019-04:233,2019-05:225,2019-06:177,2019-07:204,2019-08:245,2019-10:101,2019-11:113,2019-12:76,2020-01:74,2020-02:86,2020-03:121,2020-04:156,2020-05:120,2020-06:138,2020-07:95,2020-08:36,2020-09:85,2020-10:92,2020-11:102,2020-12:75,2021-01:61,2021-02:58,2021-03:133,2021-04:130,2021-05:83,2021-06:90,2021-07:74,2021-08:100,2021-09:97,2021-10:97,2021-11:120,2021-12:90,2022-01:121,2022-02:104,2022-03:103,2022-04:108,2022-05:108,2022-06:107,2022-07:112,2022-08:141,2022-09:112,2022-10:134,2022-11:120,2022-12:92,2023-01:124,2023-02:105,2023-03:164,2023-04:104,2023-05:84,2023-06:109,2023-07:92,2023-08:115,2023-09:129,2023-10:97,2023-11:128,2023-12:30,2024-01:164,2024-02:187,2024-03:203,2024-04:169,2024-05:177,2024-06:182,2024-07:178,2024-08:160,2024-09:173,2024-10:257,2024-12:130,2025-01:174,2025-02:221,2025-03:212,2025-04:257,2025-05:302,2025-06:285,2025-08:187,2025-09:279,2025-10:296,2025-11:230,2025-12:189,2026-01:201,2026-02:243,2026-03:278,2026-04:288,2026-05:279,2026-06:261,2026-07:235,2026-08:175,2026-09:261,2026-10:219,2026-11:207',
+  );
+
+  it('maps ERA5 captured citation series and keeps empty monthly arrays without citationsWithoutYear', () => {
+    const mapped = mapOverTime({
+      citationsOverTime: [
+        { year: '2021', total: 1 },
+        { year: '2022', total: 45 },
+        { year: '2024', total: 239 },
+        { year: '2025', total: 753 },
+        { year: '2026', total: 957 },
+      ],
+      viewsOverTime: [],
+      downloadsOverTime: [],
+    });
+    expect(mapped).toStrictEqual({
+      citations: [
+        { year: 2021, total: 1 },
+        { year: 2022, total: 45 },
+        { year: 2024, total: 239 },
+        { year: 2025, total: 753 },
+        { year: 2026, total: 957 },
+      ],
+      views: [],
+      downloads: [],
+    });
+    expect(mapped).not.toHaveProperty('citationsWithoutYear');
+  });
+
+  it('maps dryad.234 captured series, folding "0000" into citationsWithoutYear and preserving all 162/163 months', () => {
+    const mapped = mapOverTime({
+      citationsOverTime: DRYAD_234_CITATIONS,
+      viewsOverTime: DRYAD_234_VIEWS,
+      downloadsOverTime: DRYAD_234_DOWNLOADS,
+    });
+    expect(mapped.citationsWithoutYear).toBe(1);
+    expect(mapped.citations).toHaveLength(11);
+    expect(mapped.citations[0]).toEqual({ year: 2015, total: 1 });
+    expect(mapped.citations[10]).toEqual({ year: 2026, total: 54 });
+    expect(
+      mapped.citations.reduce((s, e) => s + e.total, 0) + (mapped.citationsWithoutYear ?? 0),
+    ).toBe(280);
+    expect(mapped.views).toHaveLength(162);
+    expect(mapped.views[0]).toEqual({ yearMonth: '2010-11', total: 95 });
+    expect(mapped.views[161]).toEqual({ yearMonth: '2026-11', total: 608 });
+    expect(mapped.views.reduce((s, e) => s + e.total, 0)).toBe(64_109);
+    expect(mapped.downloads).toHaveLength(163);
+    expect(mapped.downloads[0]).toEqual({ yearMonth: '2010-11', total: 88 });
+    expect(mapped.downloads[162]).toEqual({ yearMonth: '2026-11', total: 207 });
+    expect(mapped.downloads.reduce((s, e) => s + e.total, 0)).toBe(26_041);
+  });
+
+  it('returns empty arrays without citationsWithoutYear for sparse, empty, or null upstream attributes', () => {
+    expect(mapOverTime({})).toStrictEqual({ citations: [], views: [], downloads: [] });
+    expect(
+      mapOverTime({ citationsOverTime: null, viewsOverTime: null, downloadsOverTime: null }),
+    ).toStrictEqual({ citations: [], views: [], downloads: [] });
+    expect(
+      mapOverTime({ citationsOverTime: [], viewsOverTime: [], downloadsOverTime: [] }),
+    ).toStrictEqual({ citations: [], views: [], downloads: [] });
+  });
+
+  it('merges duplicates by summing, sorts ascending, and folds 0000/0/blank/invalid years into citationsWithoutYear', () => {
+    const mapped = mapOverTime({
+      citationsOverTime: [
+        { year: '2025', total: 10 },
+        { year: '2023', total: 4 },
+        { year: 2025, total: 7 },
+        { year: ' 2023 ', total: 1 },
+        { year: '0000', total: 2 },
+        { year: 0, total: 3 },
+        { year: '', total: 4 },
+        { year: '   ', total: 5 },
+        { year: null, total: 6 },
+        { total: 7 },
+        { year: 'unknown', total: 8 },
+        { year: '-2020', total: 9 },
+        { year: '0001', total: 1 },
+        { year: '2024-01', total: 1 },
+        { year: 10_000, total: 1 },
+      ],
+      viewsOverTime: [
+        { yearMonth: '2025-03', total: 5 },
+        { yearMonth: '2024-12', total: 2 },
+        { yearMonth: ' 2025-03 ', total: 8 },
+        { yearMonth: '2025-01', total: 0 },
+      ],
+      downloadsOverTime: [
+        { yearMonth: '2026-02', total: 0 },
+        { yearMonth: '2025-12', total: -0 },
+        { yearMonth: '2026-01', total: 2 },
+        { yearMonth: '2026-01', total: 3 },
+      ],
+    });
+    expect(mapped).toStrictEqual({
+      citations: [
+        { year: 2023, total: 5 },
+        { year: 2025, total: 17 },
+      ],
+      citationsWithoutYear: 47,
+      views: [
+        { yearMonth: '2024-12', total: 2 },
+        { yearMonth: '2025-01', total: 0 },
+        { yearMonth: '2025-03', total: 13 },
+      ],
+      downloads: [
+        { yearMonth: '2025-12', total: 0 },
+        { yearMonth: '2026-01', total: 5 },
+        { yearMonth: '2026-02', total: 0 },
+      ],
+    });
+    expect(Object.is(mapped.downloads[0]?.total, 0)).toBe(true);
+  });
+
+  it('drops invalid yearMonth values and non-integer, negative, or non-finite totals, and omits zero citationsWithoutYear', () => {
+    const mapped = mapOverTime({
+      citationsOverTime: [
+        { year: '0000', total: 0 },
+        { year: '0000', total: -3 },
+        { year: '2024', total: -1 },
+        { year: '2024', total: 1.5 },
+        { year: '2024', total: Number.NaN },
+        { year: '2024', total: Number.POSITIVE_INFINITY },
+        { year: '2024', total: null },
+        { year: '2024', total: '10' as unknown as number },
+        null as unknown as { year: string; total: number },
+        { year: '2024', total: 0 },
+      ],
+      viewsOverTime: [
+        { yearMonth: '2025-00', total: 5 },
+        { yearMonth: '2025-13', total: 5 },
+        { yearMonth: '0000-01', total: 5 },
+        { yearMonth: '2025-1', total: 5 },
+        { yearMonth: '2025', total: 5 },
+        { yearMonth: '', total: 5 },
+        { yearMonth: null, total: 5 },
+        { yearMonth: '2025-06', total: -1 },
+        { yearMonth: '2025-06', total: 2.5 },
+        { yearMonth: '2025-06', total: Number.NaN },
+        { yearMonth: '2025-06', total: Number.POSITIVE_INFINITY },
+        null as unknown as { yearMonth: string; total: number },
+        { yearMonth: '2025-06', total: 4 },
+      ],
+      downloadsOverTime: [{ yearMonth: '2025-12', total: 0 }],
+    });
+    expect(mapped).toStrictEqual({
+      citations: [{ year: 2024, total: 0 }],
+      views: [{ yearMonth: '2025-06', total: 4 }],
+      downloads: [{ yearMonth: '2025-12', total: 0 }],
+    });
+    expect(mapped).not.toHaveProperty('citationsWithoutYear');
   });
 });

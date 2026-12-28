@@ -11,9 +11,8 @@
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type DocumentSlice, renderCitation, sliceDocument } from '@/services/datacite/citation.js';
-import { DataCiteService, type StyleVerdict } from '@/services/datacite/datacite-service.js';
-import { TtlCache } from '@/services/http/ttl-cache.js';
-import type { CachedResponse } from '@/services/http/upstream-client.js';
+import { createStyleVerdictCache, DataCiteService } from '@/services/datacite/datacite-service.js';
+import { createResponseCache } from '@/services/http/upstream-client.js';
 import {
   CITATION_STYLE_ALIASES,
   FALLBACK_CITATION_STYLES,
@@ -45,11 +44,11 @@ function build() {
     renders('10.5555/other', 'Other. (2020). <i>Other</i>.'),
     renders('10.5061/dryad.234', CANARY_DEFAULT_HTML),
   ]);
-  const styleVerdicts = new TtlCache<StyleVerdict>({ now: clock.now });
+  const styleVerdicts = createStyleVerdictCache({ now: clock.now });
   const service = new DataCiteService({
     fetch: http.fetch,
     pacer: fastPacer(),
-    cache: new TtlCache<CachedResponse>({ now: clock.now }),
+    cache: createResponseCache({ now: clock.now }),
     styleVerdicts,
     version: TEST_VERSION,
   });
@@ -60,7 +59,7 @@ function build() {
 describe('style verdicts', () => {
   it('carries the requested negotiated URL through a successful cached style verdict', async () => {
     const { service } = build();
-    service.styleVerdicts.set('ieee', 'supported', DAY_MS);
+    service.styleVerdicts.set('ieee', 'supported');
     await expect(
       renderCitation(
         service,
@@ -103,7 +102,7 @@ describe('style verdicts', () => {
 
   it('renders an explicit apa without consulting the verdict cache', async () => {
     const { http, service, styleVerdicts } = build();
-    styleVerdicts.set('apa', 'unsupported', DAY_MS);
+    styleVerdicts.set('apa', 'unsupported');
     const ctx = createMockContext();
     await expect(
       renderCitation(service, { doi: '10.5061/dryad.8515', format: 'text', style: 'apa' }, ctx),

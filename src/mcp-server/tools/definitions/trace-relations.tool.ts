@@ -331,7 +331,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
             status: z
               .enum(['ok', 'skipped'])
               .describe(
-                'skipped in event_offset mode; otherwise a reverse query that does not answer fails the whole call.',
+                'skipped in event_offset mode; otherwise ok (if the root reverse lookup first page does not answer, the call fails).',
               ),
             total: z
               .number()
@@ -341,7 +341,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
             fetched: z
               .number()
               .describe(
-                'Records this call read: at most 100, or the first 10 when those list over 10,000 related identifiers between them.',
+                'Records this call read: at most 100, or the first 10 when those list over 10,000 related identifiers between them or when the 100-record page does not answer.',
               ),
             secondHop: z
               .object({
@@ -353,12 +353,18 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
                 fetched: z
                   .number()
                   .describe(
-                    'Records this call read of them: at most 100, or the first 10 when those list over 10,000 related identifiers between them.',
+                    'Records this call read of them: at most 100, or the first 10 when those list over 10,000 related identifiers between them or when the 100-record page does not answer.',
                   ),
               })
               .optional()
               .describe(
-                'Other DataCite records pointing at the second-hop frontier; present only when a second hop ran.',
+                'Other DataCite records pointing at the second-hop frontier; present when a second hop ran and its reverse lookup first page answered.',
+              ),
+            secondHopUnread: z
+              .boolean()
+              .optional()
+              .describe(
+                'True when a second-hop own-metadata or reverse-relation read did not answer in whole or in part; omitted when every second-hop read succeeded or no second hop ran.',
               ),
           })
           .describe('Other DataCite records pointing at the root.'),
@@ -431,7 +437,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       .string()
       .optional()
       .describe(
-        'Coverage caveats: non-DataCite root, no relations found, Event Data unavailable, records pointing at the DOI left unread (past the 100 one call reads, or past 10 when they are too large to read 100 of; under relation_types, the upstream total is an upper bound because DataCite indexes relatedIdentifiers and relatedItems flat) with the datacite_search_works query that lists matching records (which can include non-paired matches under relation_types), Event Data objects left out and nodes left unhydrated because DataCite did not answer in time, node cap, unexpanded second hop, neighbours past the second-hop limit, edge cap, uncounted citations.',
+        'Coverage caveats: non-DataCite root, no relations found, Event Data unavailable, records pointing at the DOI left unread (past the 100 one call reads, or past 10 when they are too large to read 100 of or when the 100-record page did not answer; under relation_types, the upstream total is an upper bound because DataCite indexes relatedIdentifiers and relatedItems flat) with the datacite_search_works query that lists matching records (which can include non-paired matches under relation_types), second-hop reads that did not answer (naming affected frontier neighbours), Event Data objects left out and nodes left unhydrated because DataCite did not answer in time, node cap, unexpanded second hop, neighbours past the second-hop limit, edge cap, uncounted citations.',
       ),
   },
 
@@ -467,10 +473,12 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       beyondFrontier,
       capBound,
       edgesFound,
+      failedReverse,
       foundEdges,
       frontier,
       largeReverse,
       reverseQuery,
+      secondHopUnread,
       unconfirmedEvents,
       unexpanded,
       unhydrated,
@@ -558,14 +566,16 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
         `No relations${input.relation_types ? ' of the requested relation_types' : ''} were found in ${searched}. Relations exist only where depositors asserted them or an Event Data link was harvested; this is not evidence that none exist.`,
       );
     }
+    const { reverseMetadata } = graph.coverage;
     if (graph.coverage.eventData.status === 'unavailable') {
       notices.push(
         eventOnly
           ? 'Event Data did not return the requested page; retry the same event_offset. No continuation progress is claimed.'
-          : 'Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.',
+          : failedReverse.root || reverseMetadata.secondHopUnread
+            ? 'Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing. Retry to include them.'
+            : 'Event Data did not answer, so harvested links (citation and requested part links, mostly from Crossref) are missing; own and reverse metadata edges are complete up to the cap. Retry to include them.',
       );
     }
-    const { reverseMetadata } = graph.coverage;
     const flatIndexCaveat =
       'DataCite indexes relatedIdentifiers and relatedItems flat, so records can match on different entries';
     /** A reverse read the first page's related identifiers stopped at that page. */
@@ -594,6 +604,17 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       notices.push(
         `${largeRecords('this DOI', 'this call', largeReverse.root, reverseMetadata)}${listAll}.`,
       );
+    } else if (failedReverse.root) {
+      const orSearch = searchQuery
+        ? relationTypes
+          ? `, or pass query ${searchQuery} to datacite_search_works to list all matching records (which can include non-paired matches)`
+          : `, or pass query ${searchQuery} to datacite_search_works to list them all`
+        : '';
+      notices.push(
+        relationTypes
+          ? `DataCite did not answer the ${REVERSE_PAGE_SIZE}-record reverse-relation page for this DOI, so this call kept the first ${num(reverseMetadata.fetched)} of ${num(reverseMetadata.total)} matching records (an upper bound under relation_types — ${flatIndexCaveat}); retry to read up to ${REVERSE_PAGE_SIZE}${orSearch}.`
+          : `DataCite did not answer the ${REVERSE_PAGE_SIZE}-record reverse-relation page for this DOI, so this call kept the first ${num(reverseMetadata.fetched)} of the ${num(reverseMetadata.total)} DataCite records that point at it; retry to read up to ${REVERSE_PAGE_SIZE}${orSearch}.`,
+      );
     } else if (reverseShort) {
       notices.push(
         relationTypes
@@ -605,6 +626,36 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       notices.push(
         `${largeRecords('the neighbours the second hop expanded', 'the second hop', largeReverse.secondHop, reverseMetadata.secondHop)}.`,
       );
+    } else if (failedReverse.secondHop && reverseMetadata.secondHop && secondHopUnread) {
+      const single = secondHopUnread.frontier.length === 1;
+      const neighbours = secondHopUnread.frontier.join(', ');
+      notices.push(
+        relationTypes
+          ? `DataCite did not answer the ${REVERSE_PAGE_SIZE}-record second-hop reverse-relation page for ${neighbours}, so the second hop kept the first ${num(reverseMetadata.secondHop.fetched)} of ${num(reverseMetadata.secondHop.total)} matching records (an upper bound under relation_types — ${flatIndexCaveat}); retry or trace ${single ? 'it' : 'a neighbour'} directly to read the rest.`
+          : `DataCite did not answer the ${REVERSE_PAGE_SIZE}-record second-hop reverse-relation page for ${neighbours}, so the second hop kept the first ${num(reverseMetadata.secondHop.fetched)} of the ${num(reverseMetadata.secondHop.total)} DataCite records that point at ${single ? 'it' : 'them'}; retry or trace ${single ? 'it' : 'a neighbour'} directly to read the rest.`,
+      );
+    }
+    if (secondHopUnread) {
+      const { frontier: expanded, ownUnanswered, reversePage1 } = secondHopUnread;
+      if (ownUnanswered.length > 0 && reversePage1) {
+        const allOwnFailed = ownUnanswered.length === expanded.length;
+        const single = expanded.length === 1;
+        notices.push(
+          allOwnFailed
+            ? `DataCite did not answer the second-hop reads for ${expanded.join(', ')}, so ${single ? 'its' : 'their'} second-hop own and reverse relations were not read and the first hop was kept; retry or trace ${single ? 'it' : 'a neighbour'} directly to follow its relations.`
+            : `DataCite did not answer the second-hop own-metadata lookup for ${ownUnanswered.join(', ')} or the second-hop reverse-relation lookup for ${expanded.join(', ')}, so those second-hop relations were not read and the records already read were kept; retry or trace a neighbour directly to follow its relations.`,
+        );
+      } else if (ownUnanswered.length > 0) {
+        const single = ownUnanswered.length === 1;
+        notices.push(
+          `DataCite did not answer the second-hop own-metadata lookup for ${ownUnanswered.join(', ')}, so ${single ? 'its' : 'their'} own outgoing relations were not read and the records already read were kept; retry or trace ${single ? 'it' : 'a neighbour'} directly to follow its relations.`,
+        );
+      } else if (reversePage1) {
+        const single = expanded.length === 1;
+        notices.push(
+          `DataCite did not answer the second-hop reverse-relation lookup for ${expanded.join(', ')}, so DataCite records pointing at ${single ? 'it' : 'them'} were not read and the records already read were kept; retry or trace ${single ? 'it' : 'a neighbour'} directly to follow its relations.`,
+        );
+      }
     }
     if (unconfirmedEvents > 0) {
       notices.push(
@@ -628,7 +679,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       const steps = [
         ...(atMax ? [] : [`raise max_nodes (≤ ${MAX_NODES})`]),
         ...narrow,
-        ...(graph.coverage.reverseMetadata.secondHop
+        ...(reverseMetadata.secondHop || reverseMetadata.secondHopUnread
           ? ['trace a depth-1 neighbour directly to follow its relations']
           : []),
       ];
@@ -760,7 +811,7 @@ export const traceRelationsTool = tool('datacite_trace_relations', {
       '',
       '## Coverage',
       `- **Own metadata:** ${ownMetadata.status} · ${num(ownMetadata.edgeCount)} asserted relations`,
-      `- **Reverse metadata:** ${reverseMetadata.status} · fetched ${num(reverseMetadata.fetched)} of ${num(reverseMetadata.total)} records${reverseMetadata.secondHop ? ` · second hop fetched ${num(reverseMetadata.secondHop.fetched)} of ${num(reverseMetadata.secondHop.total)} records` : ''}`,
+      `- **Reverse metadata:** ${reverseMetadata.status} · fetched ${num(reverseMetadata.fetched)} of ${num(reverseMetadata.total)} records${reverseMetadata.secondHop ? ` · second hop fetched ${num(reverseMetadata.secondHop.fetched)} of ${num(reverseMetadata.secondHop.total)} records` : ''}${reverseMetadata.secondHopUnread ? ' · second hop unread' : ''}`,
       `- **Event Data:** ${eventData.status}${eventData.scope ? ` · scope ${eventData.scope}` : ''}${eventData.total !== undefined ? ` · total ${num(eventData.total)}` : ''}${eventData.fetched !== undefined ? ` · fetched ${num(eventData.fetched)}` : ''}${eventData.kept !== undefined ? ` · kept ${num(eventData.kept)}` : ''}${eventData.offset !== undefined ? ` · offset ${num(eventData.offset)}` : ''}${eventData.nextEventOffset !== undefined ? ` · nextEventOffset ${num(eventData.nextEventOffset)}` : ''}${eventData.page !== undefined ? ` · page ${num(eventData.page)}` : ''}${eventData.totalPages !== undefined ? ` · totalPages ${num(eventData.totalPages)}` : ''}${eventData.hasNextPage !== undefined ? ` · hasNextPage ${eventData.hasNextPage}` : ''}${eventData.progress ? ` · progress ${eventData.progress}` : ''}${eventData.detail ? ` · ${flattenInline(eventData.detail)}` : ''}`,
     );
     return [{ type: 'text', text: lines.join('\n') }];

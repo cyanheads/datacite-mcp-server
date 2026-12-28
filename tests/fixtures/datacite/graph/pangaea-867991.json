@@ -1,0 +1,710 @@
+{
+  "root": {
+    "data": [
+      {
+        "id": "10.1594/pangaea.867991",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.867991",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2012-08)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2016,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0812.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": [],
+          "referenceCount": 0,
+          "versionOfCount": 0,
+          "partCount": 0,
+          "partOfCount": 1
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      }
+    ],
+    "meta": {
+      "total": 1,
+      "totalPages": 1,
+      "page": 1
+    }
+  },
+  "rootReverse": {
+    "data": [
+      {
+        "id": "10.1594/pangaea.849721",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.849721",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2012-08), Version 2"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2015,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsObsoletedBy",
+              "relatedIdentifier": "10.1594/pangaea.867991",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0812.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      }
+    ],
+    "meta": {
+      "total": 1,
+      "totalPages": 1,
+      "page": 1
+    }
+  },
+  "rootEvents": {
+    "data": [],
+    "meta": {
+      "total": 0,
+      "total-pages": 0,
+      "page": 1
+    }
+  },
+  "hop1Hydrate": {
+    "data": [
+      {
+        "id": "10.1594/pangaea.959213",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.959213",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2010-06 et seq)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Collection",
+            "resourceTypeGeneral": "Collection",
+            "citeproc": "article",
+            "bibtex": "misc",
+            "ris": "GEN",
+            "resourceType": "Publication Series of Datasets"
+          },
+          "publicationYear": 2023,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      }
+    ],
+    "meta": {
+      "total": 1,
+      "totalPages": 1,
+      "page": 1
+    }
+  },
+  "hop2FrontierOwn": {
+    "data": [
+      {
+        "id": "10.1594/pangaea.959213",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.959213",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2010-06 et seq)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Collection",
+            "resourceTypeGeneral": "Collection",
+            "citeproc": "article",
+            "bibtex": "misc",
+            "ris": "GEN",
+            "resourceType": "Publication Series of Datasets"
+          },
+          "publicationYear": 2023,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.849721",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.849721",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2012-08), Version 2"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2015,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsObsoletedBy",
+              "relatedIdentifier": "10.1594/pangaea.867991",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0812.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      }
+    ],
+    "meta": {
+      "total": 2,
+      "totalPages": 1,
+      "page": 1
+    }
+  },
+  "hop2ReversePage1": {
+    "data": [
+      {
+        "id": "10.1594/pangaea.896004",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.896004",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2018-02)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0218.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.896003",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.896003",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2018-01)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0118.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.896002",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.896002",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-12)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik1217.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.896005",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.896005",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2018-03)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0318.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885131",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885131",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-02)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0217.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885133",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885133",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-04)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0417.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885130",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885130",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-01)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0117.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885132",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885132",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-03)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik0317.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885213",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885213",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-11)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik1117.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      },
+      {
+        "id": "10.1594/pangaea.885140",
+        "type": "dois",
+        "attributes": {
+          "doi": "10.1594/pangaea.885140",
+          "titles": [
+            {
+              "title": "Basic and other measurements of radiation at station Tiksi (2017-10)"
+            }
+          ],
+          "types": {
+            "schemaOrg": "Dataset",
+            "resourceTypeGeneral": "Dataset",
+            "citeproc": "dataset",
+            "bibtex": "misc",
+            "ris": "DATA",
+            "resourceType": "Dataset"
+          },
+          "publicationYear": 2018,
+          "version": null,
+          "citationCount": 0,
+          "versionCount": 0,
+          "relatedIdentifiers": [
+            {
+              "relationType": "IsPartOf",
+              "relatedIdentifier": "10.1594/pangaea.959213",
+              "relatedIdentifierType": "DOI"
+            },
+            {
+              "relationType": "IsVariantFormOf",
+              "relatedIdentifier": "ftp://ftp.bsrn.awi.de/tik/tik1017.dat.gz",
+              "relatedIdentifierType": "URL"
+            }
+          ],
+          "relatedItems": []
+        },
+        "relationships": {
+          "client": {
+            "data": {
+              "id": "pangaea.repository",
+              "type": "clients"
+            }
+          }
+        }
+      }
+    ],
+    "meta": {
+      "total": 94,
+      "totalPages": 10,
+      "page": 1
+    }
+  }
+}

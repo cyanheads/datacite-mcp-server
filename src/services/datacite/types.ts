@@ -141,9 +141,20 @@ export interface RawContainer {
   volume?: string | null;
 }
 
+export interface RawOverTimeYear {
+  total?: number | null;
+  year?: number | string | null;
+}
+
+export interface RawOverTimeMonth {
+  total?: number | null;
+  yearMonth?: string | null;
+}
+
 /** Attributes of a `dois` resource; which appear depends on `fields[dois]`. */
 export interface RawDoiAttributes {
   citationCount?: number | null;
+  citationsOverTime?: RawOverTimeYear[] | null;
   container?: RawContainer | null;
   contentUrl?: string[] | string | null;
   contributors?: RawCreator[] | null;
@@ -153,6 +164,7 @@ export interface RawDoiAttributes {
   descriptions?: RawDescription[] | null;
   doi?: string | null;
   downloadCount?: number | null;
+  downloadsOverTime?: RawOverTimeMonth[] | null;
   formats?: string[] | null;
   fundingReferences?: RawFundingReference[] | null;
   geoLocations?: RawGeoLocation[] | null;
@@ -178,6 +190,7 @@ export interface RawDoiAttributes {
   versionCount?: number | null;
   versionOfCount?: number | null;
   viewCount?: number | null;
+  viewsOverTime?: RawOverTimeMonth[] | null;
 }
 
 export interface RawRelationship {
@@ -189,6 +202,11 @@ export interface RawDoiResource {
   id: string;
   relationships?: { client?: RawRelationship } | null;
   type: string;
+}
+
+/** Single-DOI JSON:API document returned by `GET /dois/{doi}`. */
+export interface RawDoiDocument {
+  data?: RawDoiResource | null;
 }
 
 export interface RawClientResource {
@@ -239,8 +257,18 @@ export interface RawDoiList {
   meta: RawDoiListMeta;
 }
 
+export interface RawProviderResource {
+  attributes?: {
+    displayName?: string | null;
+    name?: string | null;
+  } | null;
+  id: string;
+  type: string;
+}
+
 export interface RawRepositoryList {
   data: RawClientResource[];
+  included?: RawProviderResource[];
   meta: { page?: number | null; total?: number };
 }
 

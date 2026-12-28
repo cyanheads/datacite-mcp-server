@@ -17,7 +17,6 @@ import type { DataCiteService, NegotiationResult, StyleVerdict } from './datacit
 import { markupAround } from './html-text.js';
 import { jatsNotice } from './jats-notice.js';
 
-const VERDICT_TTL_MS = 24 * 60 * 60_000;
 const TEXT = CITATION_FORMATS.text;
 
 export interface CitationRequest {
@@ -117,7 +116,7 @@ export async function renderCitation(
     ctx.log.warning('Style check could not complete', { style });
     return outcomeOf(requested, uncomparedNotice(style));
   }
-  const remember = (value: StyleVerdict) => service.styleVerdicts.set(style, value, VERDICT_TTL_MS);
+  const remember = (value: StyleVerdict) => service.styleVerdicts.set(style, value);
   if (requested.body !== settledFallback.value.body) {
     remember('supported');
     return outcomeOf(requested);

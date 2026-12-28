@@ -8,33 +8,47 @@
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createOverTimeCache,
   DataCiteService,
   getDataCiteService,
+  MAX_URL_CHARS,
   NODE_FIELDS,
   type RepositorySearchRequest,
   repositoriesSearchUrlLength,
   requestTooLong,
   shutdownDataCiteServices,
   type WorkSearchRequest,
+  worksSearchFits,
   worksSearchUrlLength,
 } from '@/services/datacite/datacite-service.js';
 import type { RawDoiList } from '@/services/datacite/types.js';
 import { getRegistrationAgencyService } from '@/services/doi-ra/doi-ra-service.js';
-import { doiList, emptyDoiList, fixtureJson, fixtureResponse } from '../../helpers/fixtures.js';
+import { CALL_DEADLINE_MS, createResponseCache } from '@/services/http/upstream-client.js';
+import {
+  doiList,
+  emptyDoiList,
+  fixtureJson,
+  fixtureResponse,
+  rateLimitResponse,
+} from '../../helpers/fixtures.js';
 import {
   DATACITE,
   dataCite,
   doiRa,
   fastPacer,
+  hang,
   initServices,
   json,
+  manualClock,
   onPath,
   param,
   requestUrls,
   TEST_VERSION,
   teardownServices,
+  text,
 } from '../../helpers/harness.js';
 
 const SEARCH: WorkSearchRequest = {
@@ -52,6 +66,7 @@ const services: DataCiteService[] = [];
 afterEach(() => {
   for (const svc of services.splice(0)) svc.dispose();
   teardownServices();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.resetModules();
 });
@@ -316,6 +331,36 @@ describe('request URL length', () => {
     );
   });
 
+  it('sends certificate= on /dois and counts it in worksSearchUrlLength and worksSearchFits', async () => {
+    const { http, svc } = build([{ match: dataCite('/dois'), respond: json(emptyDoiList()) }]);
+    const request: WorkSearchRequest = {
+      ...SEARCH,
+      query: '*',
+      callerQuery: false,
+      filters: { certificates: ['CoreTrustSeal', 'DIN 31644'] },
+    };
+    await svc.searchWorks(request, createMockContext());
+    const sent = requestUrls(http)[0];
+    expect(sent?.searchParams.get('certificate')).toBe('CoreTrustSeal,DIN 31644');
+    expect(sent?.search).toContain('certificate=CoreTrustSeal%2CDIN+31644');
+    expect(worksSearchUrlLength(request)).toBe(sent?.href.length);
+
+    // Measure the exact query budget so adding &certificate=CoreTrustSeal%2CDIN+31644 (38 bytes) tips over MAX_URL_CHARS.
+    const emptyBase = worksSearchUrlLength({
+      query: 'a',
+      filters: {},
+      sort: '-download-count',
+      size: 1000,
+      facets: true,
+      page: { cursor: 'x'.repeat(512) },
+    });
+    const edgeQuery = 'a'.repeat(MAX_URL_CHARS - emptyBase + 1);
+    expect(worksSearchFits(edgeQuery, {})).toBe(true);
+    expect(worksSearchFits(edgeQuery, { certificates: ['CoreTrustSeal', 'DIN 31644'] })).toBe(
+      false,
+    );
+  });
+
   it('measures exactly the /repositories URL each search or id lookup sends', async () => {
     const { http, svc } = build([
       { match: dataCite('/repositories'), respond: json({ data: [], meta: { total: 0 } }) },
@@ -449,6 +494,129 @@ describe('hydrate batching', () => {
       unanswered: new Set(),
     });
     expect(http.calls).toHaveLength(0);
+  });
+
+  it('characterizes default queryRecords retries (3 attempts on 503)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { http, svc } = build([
+      { match: dataCite('/dois'), respond: () => json({ errors: [] }, { status: 503 }) },
+    ]);
+    const pending = rejection(
+      svc.queryRecords('doi:"10.5061/dryad.234"', NODE_FIELDS, 10, createMockContext()),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    const error = await pending;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('characterizes hydrate with a future deadline: single attempt on 503 marks unanswered while 429 still throws', async () => {
+    const { http, svc } = build([
+      {
+        match: dataCite('/dois', (url) => url.searchParams.get('ids') === '10.5555/outage'),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      {
+        match: dataCite('/dois', (url) => url.searchParams.get('ids') === '10.5555/limited'),
+        respond: () => rateLimitResponse(),
+      },
+    ]);
+    const ctx = createMockContext();
+    const degraded = await svc.hydrate(['10.5555/outage'], NODE_FIELDS, ctx, Date.now() + 30_000);
+    expect(degraded.records.size).toBe(0);
+    expect([...degraded.unanswered]).toEqual(['10.5555/outage']);
+    expect(http.calls).toHaveLength(1);
+
+    const limited = await rejection(
+      svc.hydrate(['10.5555/limited'], NODE_FIELDS, ctx, Date.now() + 30_000),
+    );
+    expect(limited.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(limited.data?.reason).toBe('rate_limited');
+  });
+
+  it('returns all DOIs unanswered with zero HTTP requests when hydrate deadline <= Date.now()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const now = Date.now();
+    const { http, svc } = build([
+      { match: dataCite('/dois'), respond: () => json(emptyDoiList()) },
+    ]);
+    const ctx = createMockContext();
+    const atNow = await svc.hydrate(['10.5555/a', '10.5555/b,c'], NODE_FIELDS, ctx, now);
+    expect(atNow.records.size).toBe(0);
+    expect([...atNow.unanswered]).toEqual(['10.5555/a', '10.5555/b,c']);
+    const inPast = await svc.hydrate(['10.5555/a'], NODE_FIELDS, ctx, now - 5_000);
+    expect(inPast.records.size).toBe(0);
+    expect([...inPast.unanswered]).toEqual(['10.5555/a']);
+    expect(http.calls).toHaveLength(0);
+
+    // Caller cancellation still rejects even when the deadline is already elapsed.
+    const abort = new AbortController();
+    abort.abort(new DOMException('Caller cancelled', 'AbortError'));
+    const cancelledCtx = createMockContext({ signal: abort.signal });
+    await expect(
+      svc.hydrate(['10.5555/a'], NODE_FIELDS, cancelledCtx, now - 5_000),
+    ).rejects.toThrow('Caller cancelled');
+  });
+
+  it('forwards optional attempts and signal on queryRecords', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const { http, svc } = build([
+      {
+        match: dataCite('/dois', param('query', 'doi:"10.5555/once"')),
+        respond: () => json({ errors: [] }, { status: 503 }),
+      },
+      {
+        match: dataCite('/dois', param('query', 'doi:"10.5555/hang"')),
+        respond: (request) => {
+          capturedSignal = request.signal;
+          return hang(request);
+        },
+      },
+    ]);
+    const ctx = createMockContext();
+    const err = await rejection(
+      svc.queryRecords('doi:"10.5555/once"', NODE_FIELDS, 100, ctx, { attempts: 1 }),
+    );
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(http.calls).toHaveLength(1);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const sibling = new AbortController();
+    const pending = svc.queryRecords('doi:"10.5555/hang"', NODE_FIELDS, 10, ctx, {
+      attempts: 1,
+      signal: sibling.signal,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    sibling.abort(new DOMException('Sibling failed', 'AbortError'));
+    await expect(pending).rejects.toThrow('Sibling failed');
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('forwards optional signal on hydrate so aborting it cancels in-flight batches instead of marking unanswered', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let capturedSignal: AbortSignal | undefined;
+    const { svc } = build([
+      {
+        match: dataCite('/dois'),
+        respond: (request) => {
+          capturedSignal = request.signal;
+          return hang(request);
+        },
+      },
+    ]);
+    const ctx = createMockContext();
+    const sibling = new AbortController();
+    const pending = svc.hydrate(
+      ['10.5555/hang'],
+      NODE_FIELDS,
+      ctx,
+      Date.now() + 30_000,
+      sibling.signal,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    sibling.abort(new DOMException('Sibling failed', 'AbortError'));
+    await expect(pending).rejects.toThrow('Sibling failed');
+    expect(capturedSignal?.aborted).toBe(true);
   });
 });
 
@@ -592,5 +760,414 @@ describe('service wiring', () => {
     expect(last.data?.retryAfter).toBeGreaterThanOrEqual(299);
     wiring.shutdownDataCiteServices();
     await Promise.all(calls);
+  });
+});
+
+describe('getOverTime', () => {
+  const singleDoiDoc = (
+    doi: string,
+    attributes: Record<string, unknown> = {
+      citationsOverTime: [{ year: '2025', total: 12 }],
+      viewsOverTime: [{ yearMonth: '2025-01', total: 40 }],
+      downloadsOverTime: [{ yearMonth: '2025-01', total: 15 }],
+    },
+  ) => ({
+    data: { id: doi, type: 'dois', attributes: { doi, ...attributes } },
+  });
+
+  it('encodes /, #, and literal % in /dois/{doi}, caches normalized OverTime for 15 min, and excludes raw bodies from shared HTTP cache', async () => {
+    const clock = manualClock();
+    const cache = createResponseCache({ now: clock.now });
+    const overTimeCache = createOverTimeCache({ now: clock.now });
+    expect(overTimeCache.name).toBe('datacite-over-time');
+
+    const dois = [
+      '10.15468/ab3s5x',
+      '10.15475/dhz/kfn/1914/1/2#page-8',
+      '10.18716/nmrshiftdb2/60004113/mrc_methanol-d4%20%28cd3od%29',
+    ];
+    const largePadding = 'x'.repeat(1_200_000);
+    const http = createFetchMock([
+      {
+        match: dataCite(`/dois/${encodeURIComponent(dois[0]!)}`),
+        respond: () =>
+          json({
+            data: {
+              id: dois[0],
+              type: 'dois',
+              attributes: {
+                doi: dois[0],
+                xml: largePadding,
+                citationsOverTime: [
+                  { year: '2019', total: 832 },
+                  { year: '2020', total: 29_839 },
+                ],
+                viewsOverTime: [],
+                downloadsOverTime: [],
+              },
+            },
+          }),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(dois[1]!)}`),
+        respond: () =>
+          json(
+            singleDoiDoc(dois[1]!, {
+              citationsOverTime: [],
+              viewsOverTime: [],
+              downloadsOverTime: [],
+            }),
+          ),
+      },
+      {
+        match: dataCite(`/dois/${encodeURIComponent(dois[2]!)}`),
+        respond: () =>
+          json(
+            singleDoiDoc(dois[2]!, {
+              citationsOverTime: [],
+              viewsOverTime: [],
+              downloadsOverTime: [],
+            }),
+          ),
+      },
+    ]);
+    const svc = new DataCiteService({
+      fetch: http.fetch,
+      cache,
+      overTimeCache,
+      pacer: fastPacer(),
+      version: TEST_VERSION,
+    });
+    services.push(svc);
+    const ctx = createMockContext();
+
+    // Large (>1 MB) and small (<1 MB) single-DOI bodies both stay out of the shared HTTP cache.
+    const first = await svc.getOverTime('10.15468/AB3S5X', ctx);
+    expect(first).toEqual({
+      ok: true,
+      overTime: {
+        citations: [
+          { year: 2019, total: 832 },
+          { year: 2020, total: 29_839 },
+        ],
+        views: [],
+        downloads: [],
+      },
+    });
+    expect(await svc.getOverTime(dois[1]!, ctx)).toEqual({
+      ok: true,
+      overTime: { citations: [], views: [], downloads: [] },
+    });
+    expect(await svc.getOverTime(dois[2]!, ctx)).toEqual({
+      ok: true,
+      overTime: { citations: [], views: [], downloads: [] },
+    });
+    expect(http.calls).toHaveLength(3);
+    expect(requestUrls(http).map((u) => u.pathname)).toEqual([
+      '/dois/10.15468%2Fab3s5x',
+      '/dois/10.15475%2Fdhz%2Fkfn%2F1914%2F1%2F2%23page-8',
+      '/dois/10.18716%2Fnmrshiftdb2%2F60004113%2Fmrc_methanol-d4%2520%2528cd3od%2529',
+    ]);
+    expect(cache.size).toBe(0);
+    expect(overTimeCache.size).toBe(3);
+    // Compact normalized cache bytes stay tiny even though raw body was >1.2 MB.
+    expect(overTimeCache.bytes).toBeLessThan(2048);
+
+    // Repeat call within 15 minutes hits overTimeCache with 0 requests, and mutating a returned
+    // value cannot poison the cached entry.
+    clock.advance(14 * 60_000);
+    const cached = await svc.getOverTime(dois[0]!, ctx);
+    expect(cached).toEqual(first);
+    if (cached.ok) {
+      cached.overTime.citations.push({ year: 2099, total: 999 });
+      cached.overTime.views.push({ yearMonth: '2099-01', total: 999 });
+    }
+    const afterMutation = await svc.getOverTime(dois[0]!, ctx);
+    expect(afterMutation).toEqual(first);
+    expect(http.calls).toHaveLength(3);
+
+    // Past 15-minute TTL, it fetches fresh.
+    clock.advance(2 * 60_000);
+    const refreshed = await svc.getOverTime(dois[0]!, ctx);
+    expect(refreshed).toEqual(first);
+    expect(http.calls).toHaveLength(4);
+    expect(cache.size).toBe(0);
+  });
+
+  it('caps concurrent optional fetches at 2, leaves >=4 of 6 pacer slots free for getWork, and allows cached hits while saturated', async () => {
+    const releases: Array<() => void> = [];
+    const started: string[] = [];
+    const onStarted: Array<() => void> = [];
+    const waitForStarted = (count: number) =>
+      started.length >= count
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            onStarted.push(() => {
+              if (started.length >= count) resolve();
+            });
+          });
+    const http = createFetchMock([
+      {
+        match: dataCite('/dois'),
+        respond: (req) => {
+          const q = new URL(req.url).searchParams.get('query') ?? '';
+          const match = /doi:"([^"]+)"/.exec(q);
+          const doi = match?.[1] ?? '10.5555/req';
+          return json(doiList([{ id: doi, type: 'dois', attributes: { doi } }]));
+        },
+      },
+      {
+        match: (req) => new URL(req.url).pathname.startsWith('/dois/10.5555%2Fslow-'),
+        respond: (req) =>
+          new Promise<Response>((resolve) => {
+            started.push(new URL(req.url).pathname);
+            releases.push(() =>
+              resolve(
+                json(
+                  singleDoiDoc('10.5555/slow', {
+                    citationsOverTime: [{ year: '2026', total: 1 }],
+                    viewsOverTime: [],
+                    downloadsOverTime: [],
+                  }),
+                ),
+              ),
+            );
+            for (const notify of [...onStarted]) notify();
+          }),
+      },
+      {
+        match: dataCite('/dois/10.5555%2Fcached'),
+        respond: () => json(singleDoiDoc('10.5555/cached')),
+      },
+    ]);
+    const pacer = createPacer({
+      name: 'datacite-slots',
+      limits: [{ requests: 1000, perMs: 60_000 }],
+      maxConcurrent: 6,
+    });
+    const svc = new DataCiteService({ fetch: http.fetch, pacer, version: TEST_VERSION });
+    services.push(svc);
+    const ctx = createMockContext();
+
+    // Prime one cached DOI before saturating.
+    expect((await svc.getOverTime('10.5555/cached', ctx)).ok).toBe(true);
+
+    // Hold 2 concurrent optional fetches open.
+    const p1 = svc.getOverTime('10.5555/slow-1', ctx);
+    const p2 = svc.getOverTime('10.5555/slow-2', ctx);
+    await waitForStarted(2);
+    expect(started).toHaveLength(2);
+
+    // 3rd concurrent uncached optional fetch degrades immediately without issuing a request or caching failure.
+    const p3 = await svc.getOverTime('10.5555/slow-3', ctx);
+    expect(p3).toEqual({ ok: false, reason: 'saturated' });
+    expect(started).toHaveLength(2);
+    expect(svc.overTimeCache.get('10.5555/slow-3')).toBeUndefined();
+
+    // Already-cached DOI still succeeds immediately while saturated.
+    expect((await svc.getOverTime('10.5555/cached', ctx)).ok).toBe(true);
+
+    // 4 concurrent required getWork calls succeed immediately in the 4 free pacer slots.
+    const required = await Promise.all(
+      [1, 2, 3, 4].map((n) => svc.getWork(`10.5555/req-${n}`, ctx)),
+    );
+    expect(required.every((r) => r !== undefined)).toBe(true);
+
+    // Release the 2 held fetches; previously saturated DOI now fetches and succeeds.
+    for (const release of releases) release();
+    expect((await p1).ok).toBe(true);
+    expect((await p2).ok).toBe(true);
+
+    const retry = svc.getOverTime('10.5555/slow-3', ctx);
+    await waitForStarted(3);
+    expect(started).toHaveLength(3);
+    releases[2]?.();
+    expect((await retry).ok).toBe(true);
+  });
+
+  it.each([
+    { label: 'HTTP 500', respond: () => json({ errors: [{ status: '500' }] }, { status: 500 }) },
+    { label: 'HTTP 503', respond: () => json({ errors: [{ status: '503' }] }, { status: 503 }) },
+    {
+      label: 'HTTP 404 (Crossref linking copy)',
+      respond: () => json({ errors: [{ status: '404' }] }, { status: 404 }),
+    },
+    { label: 'HTTP 400', respond: () => json({ errors: [{ status: '400' }] }, { status: 400 }) },
+    { label: 'HTTP 403', respond: () => json({ errors: [{ status: '403' }] }, { status: 403 }) },
+    {
+      label: 'HTTP 302 redirect',
+      respond: () =>
+        new Response(null, { status: 302, headers: { location: 'https://evil.example/doi' } }),
+    },
+    {
+      label: 'HTML 200 body',
+      respond: () => text('<!DOCTYPE html><html><body>Maintenance</body></html>'),
+    },
+    { label: 'malformed JSON', respond: () => text('{not-valid-json') },
+    { label: 'missing data object', respond: () => json({}) },
+    { label: 'null data', respond: () => json({ data: null }) },
+    { label: 'array data', respond: () => json({ data: [] }) },
+    {
+      label: 'missing attributes',
+      respond: () => json({ data: { id: '10.5555/fail', type: 'dois' } }),
+    },
+    { label: 'network error', respond: () => Promise.reject(new TypeError('fetch failed')) },
+    {
+      label: '>32 MB body',
+      respond: () => {
+        const chunk = new Uint8Array(1_000_000).fill(0x20);
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent >= 34) {
+              controller.close();
+              return;
+            }
+            sent += 1;
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(stream, { status: 200 });
+      },
+    },
+  ])('degrades cleanly on $label in 1 attempt without caching the failure', async ({ respond }) => {
+    const doi = '10.5555/fail';
+    const path = `/dois/${encodeURIComponent(doi)}`;
+    let fail = true;
+    const { http, svc } = build([
+      {
+        match: dataCite(path),
+        respond: () => (fail ? respond() : json(singleDoiDoc(doi))),
+      },
+    ]);
+    const ctx = createMockContext();
+    const first = await svc.getOverTime(doi, ctx);
+    expect(first).toEqual({ ok: false, reason: 'unavailable' });
+    expect(http.calls).toHaveLength(1);
+    expect(svc.overTimeCache.get(doi)).toBeUndefined();
+
+    // Subsequent call after upstream recovers succeeds.
+    fail = false;
+    const second = await svc.getOverTime(doi, ctx);
+    expect(second.ok).toBe(true);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('bounds a hanging /dois/{doi} call at 15 s (1 attempt) and respects a shorter remaining call deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const doi = '10.5555/hang';
+    const { http, svc } = build([
+      { match: dataCite(`/dois/${encodeURIComponent(doi)}`), respond: hang },
+    ]);
+
+    // Full budget: degrades at 15 s, not before.
+    const ctx1 = createMockContext();
+    let settled1 = false;
+    const p1 = svc.getOverTime(doi, ctx1).then((r) => {
+      settled1 = true;
+      return r;
+    });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(settled1).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await p1).toEqual({ ok: false, reason: 'unavailable' });
+    expect(http.calls).toHaveLength(1);
+    expect(svc.overTimeCache.get(doi)).toBeUndefined();
+
+    // Only 5 s left of the 45 s call deadline: aborts at 5 s, not 15 s.
+    const ctx2 = createMockContext();
+    await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS - 5_000);
+    let settled2 = false;
+    const p2 = svc.getOverTime(doi, ctx2).then((r) => {
+      settled2 = true;
+      return r;
+    });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled2).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await p2).toEqual({ ok: false, reason: 'unavailable' });
+    expect(http.calls).toHaveLength(2);
+
+    // Already expired call deadline: degrades immediately with 0 requests.
+    const ctx3 = createMockContext();
+    await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS + 1);
+    expect(await svc.getOverTime(doi, ctx3)).toEqual({ ok: false, reason: 'unavailable' });
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('rethrows caller cancellation (mid-flight and pre-aborted even when saturated) and RateLimited (429 and pacer_shed)', async () => {
+    const doi = '10.5555/rethrow';
+    // 1. Mid-flight cancellation
+    {
+      const { svc } = build([
+        { match: dataCite(`/dois/${encodeURIComponent(doi)}`), respond: hang },
+      ]);
+      const controller = new AbortController();
+      const reason = new DOMException('Cancelled by caller.', 'AbortError');
+      const pending = svc.getOverTime(doi, createMockContext({ signal: controller.signal }));
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+    }
+
+    // 2. Pre-aborted caller throws even when concurrency cap is full
+    {
+      const releases: Array<() => void> = [];
+      const { svc } = build([
+        {
+          match: (req) => new URL(req.url).pathname.startsWith('/dois/10.5555%2Fcap-'),
+          respond: () =>
+            new Promise<Response>((resolve) => {
+              releases.push(() => resolve(json(singleDoiDoc('10.5555/cap'))));
+            }),
+        },
+      ]);
+      const ctx = createMockContext();
+      const h1 = svc.getOverTime('10.5555/cap-1', ctx);
+      const h2 = svc.getOverTime('10.5555/cap-2', ctx);
+      const controller = new AbortController();
+      const reason = new DOMException('Already cancelled.', 'AbortError');
+      controller.abort(reason);
+      await expect(
+        svc.getOverTime('10.5555/cap-3', createMockContext({ signal: controller.signal })),
+      ).rejects.toBe(reason);
+      for (const release of releases) release();
+      await Promise.all([h1, h2]);
+    }
+
+    // 3. HTTP 429 rethrows RateLimited without caching
+    {
+      const { svc } = build([
+        { match: dataCite(`/dois/${encodeURIComponent(doi)}`), respond: rateLimitResponse() },
+      ]);
+      const err = await rejection(svc.getOverTime(doi, createMockContext()));
+      expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(err.data?.reason).toBe('rate_limited');
+      expect(svc.overTimeCache.get(doi)).toBeUndefined();
+    }
+
+    // 4. Pacer budget shed rethrows RateLimited
+    {
+      const http = createFetchMock([
+        {
+          match: dataCite(`/dois/${encodeURIComponent('10.5555/b1')}`),
+          respond: json(singleDoiDoc('10.5555/b1')),
+        },
+        {
+          match: dataCite(`/dois/${encodeURIComponent('10.5555/b2')}`),
+          respond: json(singleDoiDoc('10.5555/b2')),
+        },
+      ]);
+      const pacer = createPacer({
+        name: 'tight',
+        limits: [{ requests: 1, perMs: 5 * 60_000 }],
+      });
+      const svc = new DataCiteService({ fetch: http.fetch, pacer, version: TEST_VERSION });
+      services.push(svc);
+      const ctx = createMockContext();
+      expect((await svc.getOverTime('10.5555/b1', ctx)).ok).toBe(true);
+      const err = await rejection(svc.getOverTime('10.5555/b2', ctx));
+      expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
+      expect(err.data?.reason).toBe('rate_limited');
+    }
   });
 });

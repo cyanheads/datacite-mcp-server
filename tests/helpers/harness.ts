@@ -18,8 +18,7 @@ import {
   initDataCiteServices,
   shutdownDataCiteServices,
 } from '@/services/datacite/datacite-service.js';
-import { TtlCache } from '@/services/http/ttl-cache.js';
-import type { CachedResponse } from '@/services/http/upstream-client.js';
+import { createResponseCache, type ResponseCache } from '@/services/http/upstream-client.js';
 
 export const DATACITE = 'https://api.datacite.org';
 export const DOI_ORG = 'https://doi.org';
@@ -103,6 +102,26 @@ export const hang = (request: Request): Promise<Response> =>
     request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
   });
 
+/** Answers after `ms` unless the request's signal aborts first. */
+export const delayed =
+  (ms: number, respond: () => Response) =>
+  (request: Request): Promise<Response> =>
+    new Promise((resolve, reject) => {
+      if (request.signal.aborted) {
+        reject(request.signal.reason);
+        return;
+      }
+      const timer = setTimeout(() => {
+        request.signal.removeEventListener('abort', onAbort);
+        resolve(respond());
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(request.signal.reason);
+      };
+      request.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
 /**
  * Every line break beyond LF and CR that a reader may split a line on: the other
  * mandatory breaks of Unicode line breaking (UAX #14), and the file, group, and
@@ -119,7 +138,7 @@ export const OTHER_LINE_BREAKS = [
   ['PS', '\u{2029}'],
 ] as const;
 
-/** A clock the test advances by hand, for `TtlCache({ now })`. */
+/** A clock the test advances by hand, for `BoundedCache({ now })`. */
 export interface ManualClock {
   advance(ms: number): void;
   now(): number;
@@ -141,7 +160,7 @@ export const fastPacer = (name = 'test'): Pacer =>
 
 /** What {@link initServices} wired, for assertions and further routes. */
 export interface ServiceHarness {
-  cache: TtlCache<CachedResponse>;
+  cache: ResponseCache;
   clock: ManualClock;
   http: FetchMockHarness;
   pacer: Pacer;
@@ -169,7 +188,7 @@ export function initServices(
   vi.stubEnv('DATACITE_MAX_REQUESTS_PER_5MIN', '');
   const http = createFetchMock(routes);
   const clock = manualClock();
-  const cache = new TtlCache<CachedResponse>({ now: clock.now });
+  const cache = createResponseCache({ now: clock.now });
   const pacer = options.pacer ?? fastPacer('datacite-test');
   const raPacer = options.raPacer ?? fastPacer('doi-ra-test');
   initDataCiteServices({

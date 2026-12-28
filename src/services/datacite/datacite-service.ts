@@ -14,19 +14,21 @@ import {
   JsonRpcErrorCode,
   McpError,
   serviceUnavailable,
+  timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { createPacer, type Pacer } from '@cyanheads/mcp-ts-core/utils';
+import { BoundedCache, createPacer, type Pacer } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
   initRegistrationAgencyService,
   shutdownRegistrationAgencyService,
 } from '@/services/doi-ra/doi-ra-service.js';
-import { TtlCache } from '@/services/http/ttl-cache.js';
 import {
-  type CachedResponse,
+  CALL_DEADLINE_MS,
   type CooldownPolicy,
+  createResponseCache,
   isUnanswered,
+  type ResponseCache,
   UpstreamClient,
   type UpstreamRequest,
   upstreamErrorBody,
@@ -34,10 +36,11 @@ import {
 } from '@/services/http/upstream-client.js';
 import { SORT_ORDERS } from '@/services/reference/vocabularies.js';
 import { initRorService, shutdownRorService } from '@/services/ror/ror-service.js';
-import { recordDoi } from './mappers.js';
+import { mapOverTime, type OverTime, recordDoi } from './mappers.js';
 import { anyPhrase, doiQuery } from './query-builder.js';
 import type {
   RawClientResource,
+  RawDoiDocument,
   RawDoiList,
   RawDoiResource,
   RawEventList,
@@ -100,6 +103,7 @@ export interface Hydration {
 /** Filters `/dois` takes as named parameters. */
 export interface WorkSearchFilters {
   affiliationCountry?: string;
+  certificates?: string[];
   clientIds?: string[];
   fundedBy?: string;
   includeFunderChildOrganizations?: boolean;
@@ -162,18 +166,60 @@ export interface DataCiteServiceOptions {
   /** Requests per 5-minute window for the default pacer. Default 800 with a contact email, 400 without. */
   budget?: number;
   /** Response cache, shared with the registration-agency service in production. */
-  cache?: TtlCache<CachedResponse>;
+  cache?: ResponseCache;
   contactEmail?: string;
   fetch: typeof globalThis.fetch;
+  /** Normalized over-time cache (15 min), separate from the raw HTTP response cache. */
+  overTimeCache?: BoundedCache<OverTime>;
   pacer?: Pacer;
   /** Style-verdict cache (24 h), separate from the response cache. */
-  styleVerdicts?: TtlCache<StyleVerdict>;
+  styleVerdicts?: BoundedCache<StyleVerdict>;
   /** Server version for the User-Agent. Default: the framework-resolved package version. */
   version?: string;
 }
 
 /** What the style check concluded about one CSL style id. */
 export type StyleVerdict = 'supported' | 'unsupported' | 'apa_variant_unconfirmed';
+
+/** Outcome of a best-effort `/dois/{doi}` over-time lookup. */
+export type OverTimeResult =
+  { ok: true; overTime: OverTime } | { ok: false; reason: 'saturated' | 'unavailable' };
+
+const STYLE_VERDICT_TTL_MS = 24 * 60 * 60_000;
+const OVER_TIME_TTL_MS = 15 * MINUTE;
+const OVER_TIME_MAX_BYTES = 2 * 1024 * 1024;
+const OVER_TIME_MAX_ENTRIES = 500;
+const OVER_TIME_TIMEOUT_MS = 15_000;
+const OVER_TIME_MAX_CONCURRENT = 2;
+
+/** Creates the 24-hour CSL style-verdict cache. */
+export function createStyleVerdictCache(options?: {
+  now?: () => number;
+}): BoundedCache<StyleVerdict> {
+  return new BoundedCache<StyleVerdict>({
+    name: 'datacite-style-verdicts',
+    maxBytes: 256 * 1024,
+    maxEntries: 500,
+    ttlMs: STYLE_VERDICT_TTL_MS,
+    ...(options?.now && { now: options.now }),
+  });
+}
+
+/** Creates the 15-minute normalized over-time cache (`OverTime`, never raw `/dois/{doi}` bodies). */
+export function createOverTimeCache(options?: {
+  maxBytes?: number;
+  maxEntries?: number;
+  now?: () => number;
+}): BoundedCache<OverTime> {
+  return new BoundedCache<OverTime>({
+    name: 'datacite-over-time',
+    maxBytes: options?.maxBytes ?? OVER_TIME_MAX_BYTES,
+    maxEntries: options?.maxEntries ?? OVER_TIME_MAX_ENTRIES,
+    sizeOf: (value) => JSON.stringify(value).length * 2,
+    ttlMs: OVER_TIME_TTL_MS,
+    ...(options?.now && { now: options.now }),
+  });
+}
 
 function buildUrl(path: string, params: Array<[string, string | number | undefined]>): string {
   const search = new URLSearchParams();
@@ -213,6 +259,7 @@ function worksSearchUrl(request: Omit<WorkSearchRequest, 'callerQuery'>, legacy 
     ['query', request.query],
     ['resource-type-id', joined(filters.resourceTypeIds)],
     ['client-id', joined(filters.clientIds)],
+    ['certificate', joined(filters.certificates)],
     ['affiliation-country', filters.affiliationCountry],
     ['funded-by', filters.fundedBy],
     [
@@ -298,6 +345,7 @@ function repositoriesSearchUrl(request: Omit<RepositorySearchRequest, 'callerQue
     ['provider-id', request.providerId],
     ['page[size]', request.size],
     ['page[number]', request.page],
+    ['include', 'provider'],
   ]);
 }
 
@@ -363,6 +411,23 @@ function isQueryParseError(error: unknown): error is McpError {
   );
 }
 
+/** Whether a classified `invalid_query` came from syntax/lexical parsing rather than wildcard complexity. */
+function isRetriableParseError(error: unknown): boolean {
+  if (
+    !(error instanceof McpError) ||
+    error.code !== JsonRpcErrorCode.ValidationError ||
+    error.data?.reason !== 'invalid_query'
+  ) {
+    return false;
+  }
+  const body = upstreamErrorBody(error.cause) ?? '';
+  return !body.includes('too_complex_to_determinize_exception');
+}
+
+/** Whether `value` is a non-null, non-array object. */
+const isObject = (value: unknown): value is object =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 /** Whether an upstream error is an HTTP 5xx, classified `ServiceUnavailable`. */
 function isUpstream5xx(error: unknown): error is McpError {
   return (
@@ -374,8 +439,10 @@ function isUpstream5xx(error: unknown): error is McpError {
 
 /** DataCite REST client. */
 export class DataCiteService {
-  readonly styleVerdicts: TtlCache<StyleVerdict>;
+  readonly overTimeCache: BoundedCache<OverTime>;
+  readonly styleVerdicts: BoundedCache<StyleVerdict>;
   private readonly client: UpstreamClient;
+  private overTimeInFlight = 0;
   private readonly pacer: Pacer;
 
   constructor(options: DataCiteServiceOptions) {
@@ -389,11 +456,12 @@ export class DataCiteService {
         maxConcurrent: 6,
         cooldown: COOLDOWN,
       });
-    this.styleVerdicts = options.styleVerdicts ?? new TtlCache<StyleVerdict>();
+    this.overTimeCache = options.overTimeCache ?? createOverTimeCache();
+    this.styleVerdicts = options.styleVerdicts ?? createStyleVerdictCache();
     this.client = new UpstreamClient({
       service: 'DataCite',
       fetch: options.fetch,
-      cache: options.cache ?? new TtlCache<CachedResponse>(),
+      cache: options.cache ?? createResponseCache(),
       pacer: this.pacer,
       cooldown: COOLDOWN,
       userAgent: userAgent(options.version ?? config.mcpServerVersion, options.contactEmail),
@@ -406,13 +474,14 @@ export class DataCiteService {
   }
 
   /** One page of a `/dois` search, with the included client objects. */
-  searchWorks(request: WorkSearchRequest, ctx: Context): Promise<RawDoiList> {
+  searchWorks(request: WorkSearchRequest, ctx: Context, timeoutHint?: string): Promise<RawDoiList> {
     return this.search<RawDoiList>(
       worksSearchUrl(request),
-      'searchWorks',
+      'DataCite work search',
       5 * MINUTE,
       request.callerQuery,
       ctx,
+      timeoutHint,
     );
   }
 
@@ -433,7 +502,7 @@ export class DataCiteService {
       ['publisher', 'true'],
       ['page[size]', 1],
     ]);
-    const list = await this.getJson<RawDoiList>(url, 'getWork', 15 * MINUTE, ctx, {
+    const list = await this.getJson<RawDoiList>(url, 'DataCite work lookup', 15 * MINUTE, ctx, {
       maxCachedBytes: LARGE_RESPONSE_CACHE_BYTES,
     });
     const record = list.data.find((item) => item.attributes.doi?.toLowerCase() === doi);
@@ -441,6 +510,81 @@ export class DataCiteService {
     const clientId = record.relationships?.client?.data?.id;
     const client = list.included?.find((item) => item.id === clientId);
     return { record, ...(client && { client }) };
+  }
+
+  /**
+   * Best-effort per-year citations and per-month views/downloads from
+   * `GET /dois/{doi}`. Caps concurrent optional fetches at
+   * {@link OVER_TIME_MAX_CONCURRENT} so at least four of DataCite's six pacer
+   * slots remain open for required calls, passes `maxCachedBytes: 0` so multi-MB
+   * raw `/dois/{doi}` bodies never enter the shared HTTP cache, and caches only
+   * the normalized {@link OverTime} payload in {@link overTimeCache}. Rethrows
+   * caller cancellation and `rate_limited`; degrades every other failure
+   * cleanly without caching.
+   */
+  async getOverTime(doi: string, ctx: Context): Promise<OverTimeResult> {
+    ctx.signal.throwIfAborted();
+    const key = doi.toLowerCase();
+    const cached = this.overTimeCache.get(key);
+    if (cached) return { ok: true, overTime: structuredClone(cached) };
+    if (this.overTimeInFlight >= OVER_TIME_MAX_CONCURRENT) {
+      ctx.log.debug('DataCite over-time lookup skipped: concurrency cap reached', {
+        doi: key,
+        inFlight: this.overTimeInFlight,
+      });
+      return { ok: false, reason: 'saturated' };
+    }
+
+    const url = buildUrl(`/dois/${encodeURIComponent(key)}`, []);
+    const timer = new AbortController();
+    const handle = setTimeout(() => timer.abort(), OVER_TIME_TIMEOUT_MS);
+    this.overTimeInFlight += 1;
+    try {
+      const document = await this.getJson<RawDoiDocument>(
+        url,
+        'DataCite over-time lookup',
+        OVER_TIME_TTL_MS,
+        ctx,
+        {
+          attempts: 1,
+          attemptTimeoutMs: OVER_TIME_TIMEOUT_MS,
+          maxCachedBytes: 0,
+          signal: timer.signal,
+        },
+      );
+      const attributes =
+        isObject(document) && isObject(document.data) ? document.data.attributes : undefined;
+      if (!isObject(attributes)) {
+        ctx.log.warning('DataCite over-time lookup returned unexpected payload shape', {
+          doi: key,
+        });
+        return { ok: false, reason: 'unavailable' };
+      }
+      const overTime = mapOverTime(attributes);
+      this.overTimeCache.set(key, overTime);
+      return { ok: true, overTime: structuredClone(overTime) };
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      if (error instanceof McpError && error.code === JsonRpcErrorCode.RateLimited) throw error;
+      if (
+        !timer.signal.aborted &&
+        error instanceof McpError &&
+        error.code === JsonRpcErrorCode.RequestCancelled
+      ) {
+        throw error;
+      }
+      ctx.log.warning('DataCite over-time lookup failed; returning work record without overTime', {
+        doi: key,
+        ...(error instanceof McpError && {
+          code: error.code,
+          ...(error.data?.status !== undefined && { status: error.data.status }),
+        }),
+      });
+      return { ok: false, reason: 'unavailable' };
+    } finally {
+      clearTimeout(handle);
+      this.overTimeInFlight -= 1;
+    }
   }
 
   /** One DOI's record with the given `fields[dois]`, or `undefined` when DataCite holds none. */
@@ -453,17 +597,24 @@ export class DataCiteService {
       ['publisher', 'true'],
       ['page[size]', 1],
     ]);
-    const list = await this.getJson<RawDoiList>(url, 'getRecord', 15 * MINUTE, ctx);
+    const list = await this.getJson<RawDoiList>(url, 'DataCite record lookup', 15 * MINUTE, ctx);
     return list.data.find((item) => item.attributes.doi?.toLowerCase() === doi);
   }
 
   /** Records matching a composed query, newest first — the reverse-relation lookup. */
-  queryRecords(query: string, fields: string, size: number, ctx: Context): Promise<RawDoiList> {
+  queryRecords(
+    query: string,
+    fields: string,
+    size: number,
+    ctx: Context,
+    options?: Pick<UpstreamRequest, 'attempts' | 'signal'>,
+  ): Promise<RawDoiList> {
     return this.getJson<RawDoiList>(
       queryUrl(query, fields, size),
-      'queryRecords',
+      'DataCite reverse-relation lookup',
       15 * MINUTE,
       ctx,
+      options,
     );
   }
 
@@ -475,17 +626,25 @@ export class DataCiteService {
    *
    * Without `deadline`, every request is retried and any failure throws. With it
    * (epoch ms), each request gets one attempt: past the deadline no further batch
-   * is sent and those in flight are cancelled, and the DOIs of a batch that did not
-   * answer — cancelled, timed out, or failed as an outage — come back in
-   * `unanswered`. A spent request budget, a cancelled call, and any other failure
-   * still throw.
+   * is sent (and an already-elapsed deadline returns all DOIs unanswered with no
+   * requests) and those in flight are cancelled, and the DOIs of a batch that did
+   * not answer — cancelled by the deadline, timed out, or failed as an outage —
+   * come back in `unanswered`. A spent request budget, a cancelled call, an
+   * external `signal` abort, and any other failure still throw.
    */
   async hydrate(
     dois: readonly string[],
     fields: string,
     ctx: Context,
     deadline?: number,
+    signal?: AbortSignal,
   ): Promise<Hydration> {
+    if (dois.length === 0) return { records: new Map(), unanswered: new Set() };
+    ctx.signal.throwIfAborted();
+    signal?.throwIfAborted();
+    if (deadline !== undefined && deadline <= Date.now()) {
+      return { records: new Map(), unanswered: new Set(dois) };
+    }
     const plain = dois.filter((doi) => !doi.includes(','));
     const withComma = dois.filter((doi) => doi.includes(','));
     const jobs: Array<{ dois: string[]; url: string }> = [];
@@ -513,17 +672,26 @@ export class DataCiteService {
     const stop = new AbortController();
     const timer =
       deadline === undefined ? undefined : setTimeout(() => stop.abort(), deadline - Date.now());
-    const options = deadline === undefined ? {} : { attempts: 1, signal: stop.signal };
+    const requestSignal =
+      deadline === undefined
+        ? signal
+        : signal
+          ? AbortSignal.any([stop.signal, signal])
+          : stop.signal;
+    const options = {
+      ...(deadline !== undefined && { attempts: 1 }),
+      ...(requestSignal !== undefined && { signal: requestSignal }),
+    };
     let next = 0;
     const worker = async () => {
-      while (!stop.signal.aborted) {
+      while (!stop.signal.aborted && !signal?.aborted) {
         const index = next++;
         const job = jobs[index];
         if (!job) return;
         try {
           lists[index] = await this.getJson<RawDoiList>(
             job.url,
-            'hydrate',
+            'DataCite batch lookup',
             15 * MINUTE,
             ctx,
             options,
@@ -532,6 +700,7 @@ export class DataCiteService {
           const skipped =
             deadline !== undefined &&
             !ctx.signal.aborted &&
+            !signal?.aborted &&
             (stop.signal.aborted ||
               (isUnanswered(error) && error.code !== JsonRpcErrorCode.RateLimited));
           if (!skipped) {
@@ -566,18 +735,97 @@ export class DataCiteService {
       ['page[size]', 100],
       ['page[number]', request.page],
     ]);
-    return this.getJson<RawEventList>(url, 'getEvents', 15 * MINUTE, ctx);
+    return this.getJson<RawEventList>(url, 'DataCite Event Data lookup', 15 * MINUTE, ctx);
   }
 
   /** One page of repository accounts, by search or by id batch. */
-  searchRepositories(request: RepositorySearchRequest, ctx: Context): Promise<RawRepositoryList> {
+  searchRepositories(
+    request: RepositorySearchRequest,
+    ctx: Context,
+    timeoutHint?: string,
+  ): Promise<RawRepositoryList> {
     return this.search<RawRepositoryList>(
       repositoriesSearchUrl(request),
-      'searchRepositories',
+      'DataCite repository search',
       60 * MINUTE,
       request.callerQuery,
       ctx,
+      timeoutHint,
     );
+  }
+
+  /**
+   * One page of repository accounts, retrying once literally with `fallbackQuery`
+   * when the primary search yields `total === 0` or a syntax/lexical
+   * `invalid_query` (never `too_complex_to_determinize_exception`). Caller
+   * cancellation and `rate_limited` always rethrow. A transient fallback failure
+   * after a 0-hit primary returns the primary answer with `fallbackFailed: true`;
+   * after a primary parse error, transient upstream failures (`Timeout` mapped
+   * to `search_timeout`, `ServiceUnavailable`) propagate instead of masking as
+   * `invalid_query`.
+   */
+  async searchRepositoriesWithFallback(
+    request: RepositorySearchRequest,
+    fallbackQuery: string | undefined,
+    ctx: Context,
+    timeoutHint?: string,
+  ): Promise<{
+    fallbackFailed?: boolean;
+    fallbackReason?: 'parse_error' | 'zero_hits';
+    list: RawRepositoryList;
+  }> {
+    let primaryList: RawRepositoryList | undefined;
+    let primaryError: unknown;
+    try {
+      primaryList = await this.searchRepositories(request, ctx, timeoutHint);
+      if (!fallbackQuery || (primaryList.meta.total ?? 0) > 0) {
+        return { list: primaryList };
+      }
+    } catch (error) {
+      if (!fallbackQuery || !isRetriableParseError(error)) throw error;
+      primaryError = error;
+    }
+
+    try {
+      const fallbackList = await this.getJson<RawRepositoryList>(
+        repositoriesSearchUrl({ ...request, query: fallbackQuery }),
+        'DataCite repository search',
+        60 * MINUTE,
+        ctx,
+        { attempts: 1, attemptTimeoutMs: CALL_DEADLINE_MS },
+      );
+      if ((fallbackList.meta.total ?? 0) > 0) {
+        return {
+          list: fallbackList,
+          fallbackReason: primaryError !== undefined ? 'parse_error' : 'zero_hits',
+        };
+      }
+    } catch (fallbackError) {
+      if (
+        ctx.signal.aborted ||
+        (fallbackError instanceof Error && fallbackError.name === 'AbortError') ||
+        (fallbackError instanceof McpError &&
+          (fallbackError.code === JsonRpcErrorCode.RequestCancelled ||
+            fallbackError.code === JsonRpcErrorCode.RateLimited))
+      ) {
+        throw fallbackError;
+      }
+      ctx.log.warning('Repository literal fallback failed', {
+        code: fallbackError instanceof McpError ? fallbackError.code : undefined,
+      });
+      if (primaryList !== undefined) return { list: primaryList, fallbackFailed: true };
+      const mappedTimeout = this.toSearchTimeout(fallbackError, ctx, timeoutHint);
+      if (mappedTimeout) throw mappedTimeout;
+      if (
+        fallbackError instanceof McpError &&
+        fallbackError.code === JsonRpcErrorCode.ServiceUnavailable
+      ) {
+        throw fallbackError;
+      }
+    }
+
+    if (primaryList !== undefined) return { list: primaryList };
+    throw primaryError;
   }
 
   /**
@@ -604,7 +852,7 @@ export class DataCiteService {
       return await this.client.get(
         {
           url,
-          operation: 'negotiate',
+          operation: 'DataCite content negotiation',
           acceptStatuses: [200, 204, 400, 404],
           maxCachedBytes: LARGE_RESPONSE_CACHE_BYTES,
           ttlMs: (status) => (status === 200 ? 60 * MINUTE : 5 * MINUTE),
@@ -639,7 +887,10 @@ export class DataCiteService {
     operation: string,
     ttlMs: number,
     ctx: Context,
-    options: Pick<UpstreamRequest, 'attempts' | 'maxCachedBytes' | 'signal'> = {},
+    options: Pick<
+      UpstreamRequest,
+      'attempts' | 'attemptTimeoutMs' | 'maxCachedBytes' | 'signal'
+    > = {},
   ): Promise<T> {
     return this.client.get(
       { url, operation, acceptStatuses: [200], ttlMs: () => ttlMs, ...options },
@@ -648,7 +899,7 @@ export class DataCiteService {
         try {
           return JSON.parse(response.body) as T;
         } catch (error) {
-          throw internalError(`DataCite returned unparseable JSON for ${operation}.`, undefined, {
+          throw internalError(`${operation} returned unparseable JSON.`, undefined, {
             cause: error,
           });
         }
@@ -656,9 +907,38 @@ export class DataCiteService {
     );
   }
 
+  /** Converts a non-cancelled search `Timeout` into a typed `search_timeout` error with `timeoutHint`. */
+  private toSearchTimeout(
+    error: unknown,
+    ctx: Context,
+    timeoutHint?: string,
+  ): McpError | undefined {
+    if (
+      ctx.signal.aborted ||
+      !(error instanceof McpError) ||
+      error.code !== JsonRpcErrorCode.Timeout
+    ) {
+      return undefined;
+    }
+    const status = typeof error.data?.status === 'number' ? error.data.status : undefined;
+    return timeout(
+      status !== undefined
+        ? `DataCite timed out answering the search (HTTP ${status}).`
+        : `DataCite did not answer the search before the ${CALL_DEADLINE_MS / 1000} s deadline.`,
+      {
+        reason: 'search_timeout',
+        retryable: true,
+        ...(timeoutHint && { recovery: { hint: timeoutHint } }),
+      },
+      { cause: error },
+    );
+  }
+
   /**
-   * A search GET whose 400 parse error means the caller's syntax when the caller
-   * wrote query syntax, and a malformed server-composed clause otherwise.
+   * A search GET bounded by {@link CALL_DEADLINE_MS} per attempt so slow
+   * searches DataCite answers in 20–45 s are not cut off and restarted. Maps a
+   * non-cancelled `Timeout` to `search_timeout` and classifies a 400 parse
+   * error against whether the caller wrote query syntax.
    */
   private async search<T>(
     url: string,
@@ -666,10 +946,15 @@ export class DataCiteService {
     ttlMs: number,
     callerQuery: boolean,
     ctx: Context,
+    timeoutHint?: string,
   ): Promise<T> {
     try {
-      return await this.getJson<T>(url, operation, ttlMs, ctx);
+      return await this.getJson<T>(url, operation, ttlMs, ctx, {
+        attemptTimeoutMs: CALL_DEADLINE_MS,
+      });
     } catch (error) {
+      const mappedTimeout = this.toSearchTimeout(error, ctx, timeoutHint);
+      if (mappedTimeout) throw mappedTimeout;
       if (!isQueryParseError(error)) throw error;
       if (!callerQuery) {
         throw internalError(
@@ -699,9 +984,10 @@ export class DataCiteService {
 /** Production wiring for every network boundary; each field is overridable. */
 export interface DataCiteServicesInit {
   budget?: number;
-  cache?: TtlCache<CachedResponse>;
+  cache?: ResponseCache;
   contactEmail?: string;
   fetch?: typeof globalThis.fetch;
+  overTimeCache?: BoundedCache<OverTime>;
   pacer?: Pacer;
   raPacer?: Pacer;
   rorPacer?: Pacer;
@@ -720,7 +1006,7 @@ export function initDataCiteServices(options: DataCiteServicesInit = {}): void {
   const contactEmail = options.contactEmail ?? serverConfig.contactEmail;
   const budget = options.budget ?? serverConfig.maxRequestsPer5Min;
   const shared = {
-    cache: options.cache ?? new TtlCache<CachedResponse>(),
+    cache: options.cache ?? createResponseCache(),
     fetch: options.fetch ?? globalThis.fetch,
     version: options.version ?? config.mcpServerVersion,
     ...(contactEmail && { contactEmail }),
@@ -728,6 +1014,7 @@ export function initDataCiteServices(options: DataCiteServicesInit = {}): void {
   _service = new DataCiteService({
     ...shared,
     ...(budget !== undefined && { budget }),
+    ...(options.overTimeCache && { overTimeCache: options.overTimeCache }),
     ...(options.pacer && { pacer: options.pacer }),
   });
   initRegistrationAgencyService({ ...shared, ...(options.raPacer && { pacer: options.raPacer }) });

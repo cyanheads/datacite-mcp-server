@@ -18,7 +18,9 @@ import {
   doiForms,
   doiQuery,
   escapeQueryText,
+  escapeRepositoryQueryText,
   funderIdClause,
+  hasExclusionOperator,
   NAME_PROXIMITY_SLOP,
   nameProximityClause,
   orcidClause,
@@ -26,7 +28,9 @@ import {
   phrase,
   placeClause,
   providerIdsClause,
+  providerNameClause,
   punctuationClause,
+  repositoryLiteralFallbackClauses,
   reverseRelationQuery,
   singleLine,
   stableHash,
@@ -94,6 +98,156 @@ describe('escapeQueryText', () => {
   it('drops the unescapable < and > and collapses whitespace and line breaks', () => {
     expect(escapeQueryText('  a <b>\r\n c d  ')).toBe('a b c d');
   });
+});
+
+describe('repository literal fallback helpers (#79 & #82)', () => {
+  it('escapes / as \\/ alongside reserved characters, strips <>, and lowercases standalone boolean keywords', () => {
+    expect(escapeRepositoryQueryText('BFH: ARBOR')).toBe('BFH\\: ARBOR');
+    expect(escapeRepositoryQueryText('2DCC - DMR-FIRST')).toBe('2DCC \\- DMR\\-FIRST');
+    expect(escapeRepositoryQueryText('Chalmers University of Technology / DORIS repository')).toBe(
+      'Chalmers University of Technology \\/ DORIS repository',
+    );
+    expect(escapeRepositoryQueryText('Antibiotic Resistant Bacteria/Genes')).toBe(
+      'Antibiotic Resistant Bacteria\\/Genes',
+    );
+    expect(escapeRepositoryQueryText('+-=&|!(){}[]^"~*?:\\/')).toBe(
+      '\\+\\-\\=\\&\\|\\!\\(\\)\\{\\}\\[\\]\\^\\"\\~\\*\\?\\:\\\\\\/',
+    );
+    expect(escapeRepositoryQueryText('Research AND Data OR NOT ANDROID NOTE <>')).toBe(
+      'Research and Data or not ANDROID NOTE',
+    );
+    expect(escapeRepositoryQueryText('<>')).toBe('');
+  });
+
+  it.each([
+    'dryad NOT figshare',
+    '(NOT figshare)',
+    '"foo"NOT bar',
+    'foo NOT"bar"',
+    '"foo"NOT"bar"',
+    'zenodo -zenodo',
+    '-zenodo',
+    'zenodo !zenodo',
+    '!zenodo',
+    'zenodo (-zenodo)',
+    '-(zenodo)',
+    '-"zenodo"',
+    '!"zenodo"',
+    '(-"zenodo")',
+    '"A" -B',
+    'foo - -bar',
+  ])('detects unquoted exclusion operator in %j', (query) => {
+    expect(hasExclusionOperator(query)).toBe(true);
+  });
+
+  it.each([
+    '2DCC - DMR-FIRST',
+    'DMR-FIRST',
+    'foo -',
+    '(foo -)',
+    'foo --bar',
+    'foo !!bar',
+    'Behavioral Studies in Management -- مطالعات رفتاری در مدیریت',
+    'Behaibioral Studies in Sports and Physical Activity  ---مطالعات رفتاری در ورزش و فعالیت بدنی',
+    'Analysis of Structure and Earthquake not Analysis',
+    '"NOT"',
+    '"-foo"',
+    '"!foo"',
+    'foo "-bar" baz',
+    'foo \\-bar',
+    'foo \\!bar',
+    '"A"-B',
+    '"A"-"B"',
+    '"A" - "B"',
+    'BFH: ARBOR',
+    'Chalmers University of Technology / DORIS repository',
+  ])('does not flag %j as an exclusion operator', (query) => {
+    expect(hasExclusionOperator(query)).toBe(false);
+  });
+
+  it('builds fallback candidates only when trigger chars exist, no exclusion applies, and escaped text is non-empty', () => {
+    expect(repositoryLiteralFallbackClauses('glacier', 8201)).toEqual([]);
+    expect(repositoryLiteralFallbackClauses('dryad OR zenodo', 8201)).toEqual([]);
+    expect(repositoryLiteralFallbackClauses('zenodo -zenodo', 8201)).toEqual([]);
+    expect(repositoryLiteralFallbackClauses('dryad NOT figshare', 8201)).toEqual([]);
+    expect(repositoryLiteralFallbackClauses('<>', 8201)).toEqual([]);
+    expect(repositoryLiteralFallbackClauses('BFH: ARBOR', 8201)).toEqual(['(BFH\\: ARBOR)']);
+    expect(
+      repositoryLiteralFallbackClauses(
+        'Association Française d’Etudes et de Recherches sur les Aérosols',
+        8201,
+      ),
+    ).toEqual([
+      "((Association Française d'Etudes et de Recherches sur les Aérosols) OR (Association Française d’Etudes et de Recherches sur les Aérosols) OR (Association Française d‘Etudes et de Recherches sur les Aérosols) OR (Association Française dʼEtudes et de Recherches sur les Aérosols))",
+      '(Association Française d’Etudes et de Recherches sur les Aérosols)',
+    ]);
+    // Too many apostrophes: skips expansion, still offers single escaped literal.
+    expect(repositoryLiteralFallbackClauses(`BFH: ${"a'".repeat(10)}`, 8201)).toEqual([
+      `(BFH\\: ${"a'".repeat(10)})`,
+    ]);
+  });
+
+  it('builds provider.name phrases escaping quotes and backslashes while keeping / and : bare', () => {
+    expect(providerNameClause('University of Oxford')).toBe('provider.name:"University of Oxford"');
+    expect(
+      providerNameClause('Philipps-Universität Marburg/Universitätsbibliothek: "A"\n\\ B'),
+    ).toBe('provider.name:"Philipps-Universität Marburg/Universitätsbibliothek: \\"A\\" \\\\ B"');
+  });
+
+  /**
+   * Timeout 0: synchronous thread-CPU timing across 5k/20k/80k and 64× span
+   * (5k -> 320k, ratio < 256) on worst-case shapes for hasExclusionOperator and
+   * escapeRepositoryQueryText, run on both Bun and Node.
+   */
+  it('bounds exclusion-guard and repository-escaper thread CPU across 64-fold growth', () => {
+    const BASE = 5000;
+    const perCallMicros = (fn: (value: string) => unknown, value: string, calls: number) => {
+      const start = process.threadCpuUsage();
+      for (let call = 0; call < calls; call++) fn(value);
+      const cpu = process.threadCpuUsage(start);
+      return Math.max(1, cpu.user + cpu.system) / calls;
+    };
+    const scanners: Record<string, (value: string) => unknown> = {
+      hasExclusionOperator,
+      escapeRepositoryQueryText,
+    };
+    const shapes: Record<string, (n: number) => string> = {
+      'repeated unclosed quotes': (n) => '"'.repeat(n),
+      'unclosed quote + escaped quotes': (n) => `"${'\\"'.repeat(n / 2)}`,
+      'many empty quoted phrases': (n) => '""'.repeat(n / 2),
+      'nested parens': (n) => `${'('.repeat(n / 2)}${')'.repeat(n / 2)}`,
+      'overlapping hyphen-space prefixes': (n) => ' - '.repeat(n / 3),
+      'repeated dash separators': (n) => ' -- '.repeat(n / 4),
+      'angle-bracket whitespace run': (n) => `<${' '.repeat(n - 2)}>`,
+      'one long line, then a break': (n) => `${'a:b/'.repeat(n / 4)}\ny`,
+      'many CRLF line breaks': (n) => 'a/b\r\n'.repeat(n / 5),
+    };
+    for (const [scannerName, scan] of Object.entries(scanners)) {
+      for (const [shapeName, shape] of Object.entries(shapes)) {
+        const base = shape(BASE);
+        const growth: number[] = [];
+        for (const size of [BASE * 4, BASE * 16, BASE * 64]) {
+          const value = shape(size);
+          let least = Number.POSITIVE_INFINITY;
+          for (let pair = 0; pair < 5; pair++) {
+            const baseMicros = perCallMicros(scan, base, size / BASE);
+            const sizeMicros = perCallMicros(scan, value, 1);
+            expect(sizeMicros).toBeLessThan(250_000);
+            least = Math.min(least, sizeMicros / baseMicros);
+          }
+          expect(least).toBeLessThan((4 * size) / BASE);
+          growth.push(Number(least.toFixed(1)));
+        }
+        console.info(
+          'repo-fallback CPU growth',
+          process.versions.bun ? 'Bun' : 'Node',
+          scannerName,
+          shapeName,
+          growth,
+        );
+      }
+    }
+  }, 0);
 });
 
 describe('phrases and clauses', () => {
